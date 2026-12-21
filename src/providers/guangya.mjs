@@ -1,0 +1,424 @@
+import {
+  cleanMediaTitle,
+  filterVideoFiles,
+  hasArchiveFiles,
+  hasISOFiles,
+  naturalCompare,
+  sanitizePathSegment,
+} from "../core.mjs"
+import { qrCodeToSvgDataUri } from "../qrcode.mjs"
+
+const GUANGYA_CLIENT_ID = "aMe-8VSlkrbQXpUR"
+const ACCOUNT_BASE = "https://account.guangyapan.com"
+const API_BASE = "https://api.guangyapan.com"
+const GUANGYA_UA = "Mozilla/5.0"
+
+function gyHeaders(accessToken = "") {
+  const h = { "User-Agent": GUANGYA_UA, Accept: "application/json" }
+  if (accessToken) h.Authorization = `Bearer ${accessToken}`
+  return h
+}
+
+function gyStr(v) {
+  if (v === null || v === undefined) return ""
+  return String(v).trim()
+}
+
+function gyInt(v) {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+export async function startGuangyaQRLogin() {
+  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/device/code`, {
+    method: "POST",
+    headers: { ...gyHeaders(), "Content-Type": "application/json" },
+    body: { client_id: GUANGYA_CLIENT_ID, scope: "user" },
+  })
+  const body = await resp.json()
+  if (body?.error || !body?.device_code) {
+    throw new Error(body?.error_description || body?.error || "获取光鸭二维码失败")
+  }
+  const qrContent = body.verification_uri_complete || body.verification_uri
+  return {
+    provider: "guangya",
+    token: body.device_code,
+    clientId: GUANGYA_CLIENT_ID,
+    qrContent,
+    qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
+    message: "请使用光鸭云盘 App 或微信扫描二维码授权登录",
+  }
+}
+
+export async function refreshGuangyaTokens(refreshToken, clientId = GUANGYA_CLIENT_ID) {
+  const rt = gyStr(refreshToken)
+  if (!rt) throw new Error("光鸭 refresh_token 为空")
+  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/token`, {
+    method: "POST",
+    headers: { ...gyHeaders(), "Content-Type": "application/json" },
+    body: {
+      grant_type: "refresh_token",
+      refresh_token: rt,
+      client_id: clientId || GUANGYA_CLIENT_ID,
+    },
+  })
+  const body = await resp.json()
+  if (body?.error || !body?.access_token) {
+    throw new Error(`光鸭 Token 刷新失败: ${body?.error_description || body?.error || "未知错误"}`)
+  }
+  return {
+    accessToken: body.access_token,
+    refreshToken: body.refresh_token || rt,
+  }
+}
+
+async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GUANGYA_CLIENT_ID) {
+  let token = gyStr(accessToken)
+  let rToken = gyStr(refreshToken)
+  const cid = clientId || GUANGYA_CLIENT_ID
+
+  const doMe = async (tok) =>
+    host.fetch(`${ACCOUNT_BASE}/v1/user/me`, {
+      headers: gyHeaders(tok),
+    })
+
+  let resp = await doMe(token)
+  if (resp.status === 401 && rToken) {
+    const refreshed = await refreshGuangyaTokens(rToken, cid)
+    token = refreshed.accessToken
+    rToken = refreshed.refreshToken
+    resp = await doMe(token)
+  }
+  if (!resp.ok) {
+    throw new Error(`光鸭登录凭证校验失败 (HTTP ${resp.status})`)
+  }
+  const me = await resp.json()
+  if (me?.error) {
+    throw new Error(`光鸭用户信息获取失败: ${me.error}`)
+  }
+  const nickname = gyStr(me?.nickname) || gyStr(me?.name) || gyStr(me?.phone_number) || "光鸭用户"
+  const userId = gyStr(me?.id) || gyStr(me?.sub)
+  return {
+    accessToken: token,
+    refreshToken: rToken,
+    clientId: cid,
+    userId,
+    nickname,
+    detail: "已授权",
+    updatedAt: Date.now(),
+  }
+}
+
+export async function pollGuangyaQRLogin(session) {
+  const clientId = session.clientId || GUANGYA_CLIENT_ID
+  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/token`, {
+    method: "POST",
+    headers: { ...gyHeaders(), "Content-Type": "application/json" },
+    body: {
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: session.token,
+      client_id: clientId,
+    },
+  })
+  const body = await resp.json()
+  if (body?.error === "authorization_pending" || body?.error === "slow_down") {
+    return { status: "pending", message: "等待扫码授权..." }
+  }
+  if (body?.error === "expired_token" || body?.error === "access_denied") {
+    return { status: "expired", message: body?.error_description || "授权已取消或过期" }
+  }
+  if (body?.error) {
+    return { status: "error", message: body?.error_description || body.error }
+  }
+  if (!body?.access_token && !body?.refresh_token) {
+    return { status: "pending", message: "等待扫码授权..." }
+  }
+  const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId)
+  return {
+    status: "confirmed",
+    message: "光鸭云盘登录成功",
+    account,
+  }
+}
+
+export async function verifyGuangyaToken(credential, refreshToken = "") {
+  let accessToken = gyStr(credential).replace(/^Bearer\s+/i, "")
+  let rToken = gyStr(refreshToken)
+  if (!accessToken && !rToken) {
+    throw new Error("光鸭 Token 或 RefreshToken 不能为空")
+  }
+  // Short token pasted directly -> treat as refresh_token (matches original cloudhub)
+  if (accessToken && accessToken.length < 100 && !rToken) {
+    rToken = accessToken
+    accessToken = ""
+  }
+  if (!accessToken && rToken) {
+    const refreshed = await refreshGuangyaTokens(rToken, GUANGYA_CLIENT_ID)
+    accessToken = refreshed.accessToken
+    rToken = refreshed.refreshToken
+  }
+  return fetchGuangyaProfile(accessToken, rToken, GUANGYA_CLIENT_ID)
+}
+
+async function guangyaAuthPost(account, apiPath, payload) {
+  const clientId = account.clientId || GUANGYA_CLIENT_ID
+  let token = gyStr(account.accessToken)
+  let rToken = gyStr(account.refreshToken)
+  let updated = false
+
+  if (!token && rToken) {
+    const refreshed = await refreshGuangyaTokens(rToken, clientId)
+    token = refreshed.accessToken
+    rToken = refreshed.refreshToken
+    account.accessToken = token
+    account.refreshToken = rToken
+    account.updatedAt = Date.now()
+    updated = true
+  }
+  if (!token) {
+    throw new Error("尚未登录光鸭云盘，请先扫码登录")
+  }
+
+  const call = async (tok) =>
+    host.fetch(`${API_BASE}${apiPath}`, {
+      method: "POST",
+      headers: { ...gyHeaders(tok), "Content-Type": "application/json" },
+      body: payload,
+    })
+
+  let resp = await call(token)
+  if (resp.status === 401 && rToken) {
+    const refreshed = await refreshGuangyaTokens(rToken, clientId)
+    token = refreshed.accessToken
+    rToken = refreshed.refreshToken
+    account.accessToken = token
+    account.refreshToken = rToken
+    account.updatedAt = Date.now()
+    updated = true
+    resp = await call(token)
+  }
+  if (!resp.ok) {
+    const errText = await resp.text()
+    throw new Error(`光鸭接口错误 (HTTP ${resp.status}): ${errText.trim()}`)
+  }
+  const data = await resp.json()
+  return { data, updated }
+}
+
+export async function listGuangyaDir(account, parentId = "") {
+  const out = []
+  for (let page = 0; page < 10; page++) {
+    const { data } = await guangyaAuthPost(account, "/userres/v1/file/get_file_list", {
+      parentId,
+      page,
+      pageSize: 200,
+    })
+    const rawList = data?.data?.list?.length ? data.data.list : data?.data?.files || []
+    if (!Array.isArray(rawList) || rawList.length === 0) break
+
+    for (const it of rawList) {
+      const id = gyStr(it.fileId) || gyStr(it.id) || gyStr(it.fid)
+      const name = gyStr(it.fileName) || gyStr(it.name)
+      const size = gyInt(it.fileSize) || gyInt(it.size)
+      const resType = gyInt(it.resType)
+      let isDir = false
+      if (typeof it.isDir === "boolean") {
+        isDir = it.isDir
+      } else if (resType === 2) {
+        isDir = true
+      } else if (resType === 0 && gyInt(it.fileType) === 0 && size === 0) {
+        isDir = true
+      } else if (it.type === "dir" || it.type === "folder") {
+        isDir = true
+      }
+      if (id) {
+        out.push({ fileId: id, fileName: name, size, isDir })
+      }
+    }
+    if (rawList.length < 200) break
+  }
+  return out
+}
+
+export async function listGuangyaFolders(account, parentId = "", preferredName = "") {
+  const pid = gyStr(parentId)
+  const entries = await listGuangyaDir(account, pid)
+  const folders = entries
+    .filter((e) => e.isDir && e.fileId && e.fileId !== pid && e.fileName)
+    .map((e) => ({ id: e.fileId, name: e.fileName }))
+  folders.sort(
+    (a, b) =>
+      Number(b.name === preferredName) - Number(a.name === preferredName) ||
+      naturalCompare(a.name, b.name)
+  )
+  return folders
+}
+
+async function ensureGuangyaDir(account, parentId, dirName) {
+  const cleanName = sanitizePathSegment(dirName, 80) || "懒猫影视转存"
+  try {
+    const entries = await listGuangyaDir(account, parentId)
+    const hit = entries.find((e) => e.isDir && e.fileName === cleanName)
+    if (hit) return hit.fileId
+  } catch {
+    // try create
+  }
+
+  try {
+    const { data } = await guangyaAuthPost(account, "/userres/v1/file/create_dir", {
+      dirName: cleanName,
+      parentId,
+      failIfNameExist: true,
+    })
+    const createdId = gyStr(data?.data?.fileId) || gyStr(data?.data?.id)
+    if (createdId) return createdId
+  } catch {
+    // re-list below
+  }
+
+  const entries = await listGuangyaDir(account, parentId)
+  const hit = entries.find((e) => e.isDir && e.fileName === cleanName)
+  return hit ? hit.fileId : parentId
+}
+
+export async function listGuangyaFilesRecursive(account, parentId, relDir = "", depth = 0, maxDepth = 6) {
+  if (depth > maxDepth) return []
+  const entries = await listGuangyaDir(account, parentId)
+  const out = []
+  for (const e of entries) {
+    if (e.isDir) {
+      const subRel = relDir ? `${relDir}/${e.fileName}` : e.fileName
+      const sub = await listGuangyaFilesRecursive(account, e.fileId, subRel, depth + 1, maxDepth)
+      out.push(...sub)
+    } else {
+      out.push({
+        fid: e.fileId,
+        filename: e.fileName,
+        size: e.size,
+        relDir,
+      })
+    }
+    if (out.length >= 2000) break
+  }
+  return out
+}
+
+export async function listGuangyaVideosRecursive(account, targetDirId, maxDepth = 6) {
+  let allFiles = []
+  for (let attempt = 0; attempt < 3; attempt++) {
+    allFiles = await listGuangyaFilesRecursive(account, targetDirId, "", 0, maxDepth)
+    if (allFiles.length > 0) break
+    if (attempt < 2) host.sleep(1000)
+  }
+  const videos = filterVideoFiles(allFiles)
+  if (videos.length === 0) {
+    if (hasISOFiles(allFiles)) {
+      throw new Error("该光鸭分享为蓝光原盘 ISO 镜像，不支持网盘直连流播，请选择 MP4 / MKV / REMUX 片源")
+    }
+    if (hasArchiveFiles(allFiles)) {
+      throw new Error("该光鸭分享为压缩包（.zip/.rar），无法直接播放，请切换其他非压缩包片源")
+    }
+  }
+  return videos
+}
+
+export async function transferGuangyaShare(account, { shareId, password = "", rootDirName, title = "" }) {
+  const desiredRootName = sanitizePathSegment(rootDirName || "懒猫影视转存", 80) || "懒猫影视转存"
+  const pwd = gyStr(password)
+
+  // 1. Get share accessToken (forward password when present)
+  const tokenPayload = pwd ? { shareId, password: pwd, pwd } : { shareId }
+  const { data: tokResp } = await guangyaAuthPost(account, "/userres/v1/get_share_access_token", tokenPayload)
+  const shareToken = gyStr(tokResp?.data?.accessToken)
+  if (!shareToken) {
+    throw new Error(`光鸭分享已失效或无法访问: ${tokResp?.msg || "未知错误"}`)
+  }
+  const shareTitle = gyStr(tokResp?.data?.shareName) || gyStr(tokResp?.data?.title) || title || shareId
+
+  // 2. List share root files (paginated)
+  const rawList = []
+  for (let page = 0; page < 10; page++) {
+    const { data: listResp } = await guangyaAuthPost(account, "/userres/v1/get_share_page_files_list", {
+      accessToken: shareToken,
+      parent_id: "",
+      page,
+      pageSize: 100,
+    })
+    const pageItems = listResp?.data?.list?.length ? listResp.data.list : listResp?.data?.files || []
+    if (!Array.isArray(pageItems) || pageItems.length === 0) break
+    rawList.push(...pageItems)
+    if (pageItems.length < 100) break
+  }
+  const fileIds = rawList.map((it) => gyStr(it.fileId) || gyStr(it.id) || gyStr(it.fid)).filter(Boolean)
+  if (fileIds.length === 0) {
+    throw new Error("光鸭分享内没有可转存的文件")
+  }
+
+  // 3. Ensure /懒猫影视转存/<title>_<share6> isolated subfolder
+  let rootId = account.transferRootName === desiredRootName ? gyStr(account.transferRootId) : ""
+  if (rootId) {
+    try {
+      await listGuangyaDir(account, rootId)
+    } catch {
+      rootId = ""
+    }
+  }
+  if (!rootId) {
+    rootId = await ensureGuangyaDir(account, "", desiredRootName)
+  }
+
+  const shortId = String(shareId || "").slice(0, 6)
+  const cleanBase = cleanMediaTitle(title || shareTitle).title || title || shareTitle || shareId
+  const subName = `${sanitizePathSegment(cleanBase, 60) || shortId}_${shortId}`
+  const targetDirId = await ensureGuangyaDir(account, rootId, subName)
+
+  // Reuse already-restored videos in this isolated folder if present
+  try {
+    const existingFiles = await listGuangyaFilesRecursive(account, targetDirId)
+    const existingVideos = filterVideoFiles(existingFiles)
+    if (existingVideos.length > 0 && existingVideos.length >= fileIds.length) {
+      return {
+        rootId,
+        rootDirName: desiredRootName,
+        targetDirId,
+        shareTitle,
+        existingVideos,
+      }
+    }
+  } catch {
+    // proceed to restore
+  }
+
+  // 4. Restore share
+  const { data: restoreResp } = await guangyaAuthPost(account, "/userres/v1/restore_share", {
+    accessToken: shareToken,
+    fileIds,
+    parentId: targetDirId,
+  })
+  if (restoreResp?.error || (restoreResp?.msg && restoreResp.msg !== "success")) {
+    throw new Error(`光鸭转存失败: ${restoreResp.error || restoreResp.msg}`)
+  }
+
+  host.sleep(600)
+  return {
+    rootId,
+    rootDirName: desiredRootName,
+    targetDirId,
+    shareTitle,
+  }
+}
+
+export async function getGuangyaDownloadUrl(account, fileId) {
+  const { data, updated } = await guangyaAuthPost(account, "/userres/v1/get_res_download_url", {
+    fileId,
+  })
+  const dlUrl = gyStr(data?.data?.signedURL)
+  if (!dlUrl) {
+    throw new Error(`光鸭未返回有效下载地址: ${data?.msg || "未知错误"}`)
+  }
+  return {
+    url: dlUrl,
+    headers: { "User-Agent": GUANGYA_UA },
+    updatedAccount: updated ? account : null,
+  }
+}

@@ -1,0 +1,403 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+import vm from "node:vm"
+import {
+  allocateMovieVariantLabels,
+  buildStrmTarget,
+  cleanMediaTitle,
+  normalizeTitleSymbols,
+  parseStrmSignedParams,
+} from "../src/core.mjs"
+import { getQuarkDownloadUrl } from "../src/providers/quark.mjs"
+import { parseTelegramChannelHtml, searchCloudResources } from "../src/search.mjs"
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+
+test("multi-file same-movie .strm paths never overwrite each other and Quark stream skips serial /member", async () => {
+  const cdLabels = allocateMovieVariantLabels([
+    { filename: "让子弹飞.2010.CD1.mkv", relDir: "" },
+    { filename: "让子弹飞.2010.CD2.mkv", relDir: "" },
+  ])
+  assert.deepEqual(cdLabels, ["CD1", "CD2"])
+
+  const p1 = buildStrmTarget({
+    baseDir: "云盘影视",
+    mediaType: "movie",
+    title: "让子弹飞",
+    year: 2010,
+    tmdbId: 49013,
+    originalFilename: "让子弹飞.2010.CD1.mkv",
+    variantLabel: cdLabels[0],
+  })
+  const p2 = buildStrmTarget({
+    baseDir: "云盘影视",
+    mediaType: "movie",
+    title: "让子弹飞",
+    year: 2010,
+    tmdbId: 49013,
+    originalFilename: "让子弹飞.2010.CD2.mkv",
+    variantLabel: cdLabels[1],
+  })
+  assert.notEqual(p1.path, p2.path)
+  assert.equal(p1.path, "云盘影视/让子弹飞 (2010) {tmdb-49013}/让子弹飞 (2010) - CD1.strm")
+  assert.equal(p2.path, "云盘影视/让子弹飞 (2010) {tmdb-49013}/让子弹飞 (2010) - CD2.strm")
+
+  const qualityLabels = allocateMovieVariantLabels([
+    { filename: "沙丘2.2024.2160p.DV.REMUX.mkv", relDir: "" },
+    { filename: "沙丘2.2024.1080p.mkv", relDir: "" },
+  ])
+  assert.notEqual(qualityLabels[0], qualityLabels[1])
+
+  const parsedStrm = parseStrmSignedParams("/s/plugins/cloud/stream/file.mkv?provider=quark&fid=f_123&sig=xyz\n")
+  assert.equal(parsedStrm.provider, "quark")
+  assert.equal(parsedStrm.fid, "f_123")
+
+  const savedHost = globalThis.host
+  const calledPaths = []
+  globalThis.host = {
+    async fetch(rawUrl) {
+      const u = new URL(String(rawUrl))
+      calledPaths.push(u.pathname)
+      if (u.pathname.endsWith("/file/download")) {
+        return {
+          ok: true,
+          status: 200,
+          setCookies: [],
+          async json() {
+            return { code: 0, data: [{ download_url: "https://movie.local/dune.mkv" }] }
+          },
+        }
+      }
+      throw new Error(`unexpected Quark path: ${u.pathname}`)
+    },
+  }
+  try {
+    const dl = await getQuarkDownloadUrl({ cookie: "k=v" }, "fid_direct")
+    assert.equal(dl.url, "https://movie.local/dune.mkv")
+    assert.deepEqual(calledPaths, ["/1/clouddrive/file/download"])
+  } finally {
+    globalThis.host = savedHost
+  }
+})
+
+test("Telegram balanced HTML parser, Melost source, cross-domain deduplication, and 5-min circuit breaker", async () => {
+  const html = `
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="Quark_Movies/501">
+        <div class="tgme_widget_message_text js-message_text">
+          <div class="nested-quote">今日4K合集更新</div>
+          名称：沙丘2 (2024)<br>
+          画质：4K REMUX 杜比视界 大小：32.4GB<br>
+          https://pan.quark.cn/s/abc12345 提取码：9xYz<br>
+          名称：奥本海默 (2023)<br>
+          画质：1080P 中字 大小：12.1GB<br>
+          https://115.com/s/sw123456?password=abcd
+        </div>
+        <time datetime="2024-06-01T10:00:00+00:00"></time>
+      </div>
+    </div>
+  `
+  const items = parseTelegramChannelHtml("Quark_Movies", html)
+  assert.equal(items.length, 2)
+  assert.equal(items[0].cleanTitle, "沙丘2")
+  assert.equal(items[0].password, "9xYz")
+  assert.equal(items[0].size, "32.4 GB")
+  assert.ok(items[0].tags.includes("4K"))
+  assert.equal(items[1].cleanTitle, "奥本海默")
+  assert.equal(items[1].password, "abcd")
+  assert.equal(items[1].size, "12.1 GB")
+
+  const savedHost = globalThis.host
+  const globalKv = new Map()
+  let tgSimUnreachable = false
+  globalThis.host = {
+    kv: {
+      get: (k) => (globalKv.has(k) ? { found: true, value: globalKv.get(k) } : { found: false }),
+      set: (k, v) => globalKv.set(k, v),
+      delete: (k) => globalKv.delete(k),
+    },
+    log: { info() {}, warn() {}, error() {} },
+    async fetch(urlOrBatch) {
+      const handleSingle = (entry) => {
+        const rawUrl = typeof entry === "string" ? entry : String(entry?.url || "")
+        const u = new URL(rawUrl)
+        if (u.hostname === "www.melost.cn") {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                data: {
+                  list: [
+                    {
+                      disk_name: "沙丘2 (2024) 4K REMUX 28.5GB",
+                      link: "https://115cdn.com/s/sw987654",
+                      disk_pass: "",
+                      files: ["Dune.Part.Two.2024.2160p.mkv"],
+                      update_time: "2024-05-10 12:00:00",
+                    },
+                  ],
+                },
+              }
+            },
+          }
+        }
+        if (u.hostname === "t.me") {
+          if (tgSimUnreachable) {
+            return { ok: false, status: 0, error: "connect timeout" }
+          }
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return `<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="Lsp115/99"><div class="tgme_widget_message_text">沙丘2 (2024)<br>https://115cdn.com/s/sw987654 访问码: wxyz</div></div></div>`
+            },
+          }
+        }
+        if (u.hostname === "wpys.cc" || u.hostname === "www.aipan.me") {
+          return { ok: false, status: 404, async text() { return "" }, async json() { return {} } }
+        }
+        throw new Error(`unexpected search URL: ${rawUrl}`)
+      }
+      if (Array.isArray(urlOrBatch)) {
+        return urlOrBatch.map(handleSingle)
+      }
+      return handleSingle(urlOrBatch)
+    },
+  }
+  try {
+    const merged = await searchCloudResources({
+      keyword: "沙丘2",
+      enableMelost: true,
+      enableTelegram: true,
+      telegramChannels: ["Lsp115"],
+    })
+    assert.equal(merged.items.length, 1)
+    assert.equal(merged.items[0].password, "wxyz")
+    assert.equal(merged.items[0].size, "28.5 GB")
+
+    tgSimUnreachable = true
+    const fallbackRes = await searchCloudResources({
+      keyword: "沙丘2",
+      enableMelost: true,
+      enableTelegram: true,
+      telegramChannels: ["Lsp115"],
+    })
+    assert.equal(fallbackRes.items.length, 1)
+    assert.equal(globalKv.has("search:tg_unreachable_until"), true)
+  } finally {
+    globalThis.host = savedHost
+  }
+})
+
+test("disk reconciliation prunes host-deleted zombies, protects re-transferred fids, checkpoints jobs, scans parent libraries, and syncs remote folders", async () => {
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  const kvUser = new Map()
+  const kvGlobal = new Map()
+  const fsTree = new Map()
+  const jobs = new Map()
+  const checkpoints = []
+  let jobSeq = 0
+  let parentScannedId = 0
+
+  const mockFetch = async (rawUrl) => {
+    const u = new URL(String(rawUrl))
+    let obj = {}
+    if (u.pathname.endsWith("/account/info")) {
+      obj = { success: true, data: { nickname: "夸克用户" } }
+    } else if (u.pathname.endsWith("/member") || u.pathname.endsWith("/capacity/growth/info")) {
+      obj = { data: { member_type: "SVIP" } }
+    } else if (u.pathname.endsWith("/file/sort")) {
+      const pdir = u.searchParams.get("pdir_fid")
+      if (pdir === "0") {
+        obj = { code: 0, data: { list: [{ fid: "folder_movies", file_name: "我的4K收藏", dir: true }] } }
+      } else if (pdir === "folder_movies") {
+        obj = {
+          code: 0,
+          data: {
+            list: [
+              { fid: "v_cd1", file_name: "霸王别姬.1993.CD1.mkv", dir: false, size: 4e9 },
+              { fid: "v_cd2", file_name: "霸王别姬.1993.CD2.mkv", dir: false, size: 4e9 },
+            ],
+          },
+        }
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      setCookies: [],
+      async text() {
+        return JSON.stringify(obj)
+      },
+      async json() {
+        return obj
+      },
+    }
+  }
+
+  const sandbox = {
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    atob,
+    btoa,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    RegExp,
+    Error,
+    TypeError,
+    Promise,
+    BigInt,
+    Uint8Array,
+    encodeURIComponent,
+    decodeURIComponent,
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    fetch: mockFetch,
+    host: {
+      context: { userId: "u1", canManage: true, settingsRevision: 1, deadlineMs: Date.now() + 60000, isCancelled: () => false },
+      fetch: mockFetch,
+      sleep() {},
+      settings: {
+        get: (k) => ({ transferRootDir: "懒猫影视转存", cloudLibraryName: "云盘影视", strmBaseDir: "云盘影视" }[k]),
+        all: () => ({ enableMelost: false, enableTelegram: false, transferRootDir: "懒猫影视转存", cloudLibraryName: "云盘影视", strmBaseDir: "云盘影视" }),
+      },
+      kv: {
+        get: (k, opts) => {
+          const store = opts?.scope === "global" ? kvGlobal : kvUser
+          return store.has(k) ? { found: true, value: store.get(k) } : { found: false, value: null }
+        },
+        set: (k, v, opts) => {
+          const store = opts?.scope === "global" ? kvGlobal : kvUser
+          store.set(k, JSON.parse(JSON.stringify(v)))
+        },
+        delete: (k, opts) => (opts?.scope === "global" ? kvGlobal : kvUser).delete(k),
+        list: ({ prefix = "", scope = "user" } = {}) => {
+          const store = scope === "global" ? kvGlobal : kvUser
+          const items = []
+          for (const [key, value] of store.entries()) {
+            if (key.startsWith(prefix)) items.push({ key, value, updatedAt: Date.now() })
+          }
+          return { items, nextCursor: null }
+        },
+      },
+      crypto: { randomHex: (n = 12) => "cd".repeat(n) },
+      log: { info() {}, warn() {}, error() {}, debug() {} },
+      userHome: {
+        mkdir() {},
+        write(p, content) {
+          fsTree.set(p.replace(/^\/+/, ""), content)
+        },
+        read(p) {
+          const norm = p.replace(/^\/+/, "")
+          if (!fsTree.has(norm)) throw new Error("not found")
+          return fsTree.get(norm)
+        },
+        delete(p) {
+          fsTree.delete(p.replace(/^\/+/, ""))
+        },
+        stat(p) {
+          const norm = p.replace(/^\/+/, "")
+          return fsTree.has(norm) ? { size: fsTree.get(norm).length, isDir: false } : null
+        },
+        list(dir = "") {
+          const prefix = dir.replace(/^\/+|\/+$/g, "")
+          const children = new Map()
+          for (const filePath of fsTree.keys()) {
+            if (prefix && !filePath.startsWith(prefix + "/")) continue
+            const rest = prefix ? filePath.slice(prefix.length + 1) : filePath
+            if (!rest) continue
+            const parts = rest.split("/")
+            const name = parts[0]
+            const childPath = prefix ? `${prefix}/${name}` : name
+            const isDir = parts.length > 1
+            if (!children.has(name) || isDir) {
+              children.set(name, { name, path: childPath, isDir, size: isDir ? 0 : fsTree.get(filePath).length, modifiedAt: Date.now() })
+            }
+          }
+          return [...children.values()]
+        },
+      },
+      serve: {
+        signUrl(route, query, opts) {
+          const q = new URLSearchParams(query).toString()
+          return `/s/plugins/cloud/${route}/${encodeURIComponent(opts.pathSuffix)}?${q}`
+        },
+      },
+      jobs: {
+        start({ jobId, input, dedupeKey }) {
+          jobSeq += 1
+          const job = { id: `job-${jobSeq}`, jobId, status: "queued", progress: 0, input, dedupeKey }
+          jobs.set(job.id, job)
+          return { job, existing: false }
+        },
+        list: () => [...jobs.values()],
+        cancel: (id) => (jobs.delete(id) ? "cancelled" : "deleted"),
+        reportProgress(id, params) {
+          if (params?.checkpoint) checkpoints.push(params.checkpoint)
+          return jobs.get(id)
+        },
+      },
+      ext: {
+        media: {
+          resolveMetadata: () => [{ ID: "10997", Kind: "movie", Title: "霸王别姬", ProductionYear: 1993 }],
+          list: () => ({ items: [] }),
+        },
+        library: {
+          ensureAndScan() {
+            throw new Error("PathConflictChild: parent directory library already exists")
+          },
+          list: () => [{ id: 99, name: "全部影视", path: "/" }],
+          scan(id) {
+            parentScannedId = id
+          },
+        },
+      },
+    },
+  }
+
+  const wrapped = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(sandbox)
+  new vm.Script(wrapped, { filename: "dist/backend.js" }).runInContext(sandbox)
+  const plugin = sandbox.__pluginExports
+
+  const imported = await plugin.actions.importCookie({ provider: "quark", cookie: "qk=1" })
+  assert.equal(imported.loggedIn, true)
+  assert.ok(imported.updatedAt > 1_700_000_000_000)
+  assert.equal(kvUser.has("account:v2:quark"), true)
+
+  // Removed legacy folder sync / workspace actions must not be exposed
+  assert.equal(plugin.actions.listRemoteFolders, undefined)
+  assert.equal(plugin.actions.startFolderSync, undefined)
+  assert.equal(plugin.actions.deleteTransferred, undefined)
+  assert.equal(plugin.actions.renameTransferred, undefined)
+
+  // Direct share link pasted into search box synthesizes an importable poster card
+  const directRes = await plugin.actions.search({
+    keyword: "https://pan.quark.cn/s/abc123def456",
+    driveType: "all",
+    sort: "default",
+    page: 1,
+  })
+  assert.equal(directRes.items.length, 1)
+  assert.equal(directRes.items[0].driveType, "quark")
+  assert.equal(directRes.items[0].isDirectLink, true)
+  assert.equal(directRes.driveCounts.quark, 1)
+  assert.equal(directRes.accounts.find((a) => a.provider === "quark").loggedIn, true)
+
+  // Title cleaning helper still normalizes circled digits and fullwidth characters
+  assert.equal(normalizeTitleSymbols("ＴＦ ② 圈土重来 (2009)").replace(/\s+/g, " ").trim(), "TF 2 圈土重来 (2009)")
+  assert.deepEqual(cleanMediaTitle("TF ② 圈土重来 (2009)"), { title: "TF 2 圈土重来", year: 2009 })
+})

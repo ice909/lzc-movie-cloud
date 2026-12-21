@@ -1,0 +1,1681 @@
+import {
+  PROVIDERS,
+  allocateMovieVariantLabels,
+  buildStrmTarget,
+  canonicalShareKey,
+  classifyTransferVideos,
+  cleanMediaTitle,
+  extractMovieIdentityForVideo,
+  extractSeasonEpisodeClassified,
+  extractSeasonFromText,
+  fileExt,
+  fileStem,
+  filterVideoFiles,
+  isBonusOrAdFile,
+  isSupportedProvider,
+  isVideoFilename,
+  naturalCompare,
+  normalizeSettings,
+  normalizeTitleSymbols,
+  parseShareLink,
+  parseStrmSignedParams,
+  providerLabel,
+  sanitizeRelDir,
+  stripSeasonSuffix,
+  toAccountStatus,
+} from "./core.mjs"
+import {
+  getGuangyaDownloadUrl,
+  listGuangyaVideosRecursive,
+  pollGuangyaQRLogin,
+  startGuangyaQRLogin,
+  transferGuangyaShare,
+  verifyGuangyaToken,
+} from "./providers/guangya.mjs"
+import {
+  classifyPan115NonVideoError,
+  getPan115DownloadUrl,
+  listPan115FilesRecursive,
+  pollPan115QRLogin,
+  startPan115QRLogin,
+  transferPan115Share,
+  verifyPan115Cookie,
+} from "./providers/pan115.mjs"
+import {
+  getQuarkDownloadUrl,
+  listQuarkVideosRecursive,
+  pollQuarkQRLogin,
+  setQuarkCookieUpdater,
+  startQuarkQRLogin,
+  transferQuarkShare,
+  verifyQuarkCookie,
+} from "./providers/quark.mjs"
+import { searchCloudResources, sortCloudSearchResults, verifySearchHits } from "./search.mjs"
+
+const KV_LEGACY_ACCOUNTS = "accounts:v2"
+const KV_ACCOUNT_PREFIX = "account:v2:"
+const KV_LEGACY_TRANSFERRED = "transferred:v2"
+const KV_TRANSFERRED_INDEX = "transferred:index:v2"
+const KV_TRANSFERRED_ITEM_PREFIX = "transferred:item:"
+const KV_QR_PREFIX = "qr:"
+const KV_DEADLINK_PREFIX = "deadlink:"
+const DEADLINK_TTL_SEC = 86400
+
+function readUserKv(key, fallback = null) {
+  const res = host.kv.get(key, { scope: "user" })
+  return res?.found ? res.value : fallback
+}
+
+function writeUserKv(key, value, ttlSec) {
+  host.kv.set(key, value, ttlSec ? { scope: "user", ttlSec } : { scope: "user" })
+}
+
+function deleteUserKv(key) {
+  host.kv.delete(key, { scope: "user" })
+}
+
+function accountKvKey(provider) {
+  return `${KV_ACCOUNT_PREFIX}${provider}`
+}
+
+function getProviderAccount(provider) {
+  if (!isSupportedProvider(provider)) return null
+  const direct = readUserKv(accountKvKey(provider), null)
+  if (direct && typeof direct === "object") return direct
+
+  const legacyMap = readUserKv(KV_LEGACY_ACCOUNTS, null)
+  if (legacyMap && typeof legacyMap === "object" && legacyMap[provider]) {
+    const migrated = legacyMap[provider]
+    writeUserKv(accountKvKey(provider), migrated)
+    return migrated
+  }
+  return null
+}
+
+function mergeProviderAccountPreservedFields(provider, prev, accountData) {
+  const next = { ...accountData }
+  if (!prev || typeof prev !== "object") return next
+
+  if (provider === "115" && (!next.userId || !prev.userId || next.userId === prev.userId)) {
+    if (!next.transferRootCid && prev.transferRootCid) {
+      next.transferRootCid = prev.transferRootCid
+      next.transferRootName = prev.transferRootName || ""
+    }
+  } else if (provider === "quark") {
+    if (!next.transferRootFid && prev.transferRootFid) {
+      next.transferRootFid = prev.transferRootFid
+      next.transferRootName = prev.transferRootName || ""
+    }
+  } else if (provider === "guangya" && (!next.userId || !prev.userId || next.userId === prev.userId)) {
+    if (!next.transferRootId && prev.transferRootId) {
+      next.transferRootId = prev.transferRootId
+      next.transferRootName = prev.transferRootName || ""
+    }
+    if (!next.refreshToken && prev.refreshToken) {
+      next.refreshToken = prev.refreshToken
+    }
+  }
+  return next
+}
+
+function saveAccount(provider, accountData) {
+  const prev = getProviderAccount(provider)
+  const next = mergeProviderAccountPreservedFields(provider, prev, accountData)
+  writeUserKv(accountKvKey(provider), next)
+
+  const legacyMap = readUserKv(KV_LEGACY_ACCOUNTS, null)
+  if (legacyMap && typeof legacyMap === "object" && provider in legacyMap) {
+    delete legacyMap[provider]
+    if (Object.keys(legacyMap).length === 0) deleteUserKv(KV_LEGACY_ACCOUNTS)
+    else writeUserKv(KV_LEGACY_ACCOUNTS, legacyMap)
+  }
+  return toAccountStatus(provider, next)
+}
+
+function patchAccount(provider, patch) {
+  const latest = getProviderAccount(provider)
+  if (!latest) return null
+  return saveAccount(provider, { ...latest, ...patch })
+}
+
+setQuarkCookieUpdater((nextCookie) => {
+  patchAccount("quark", { cookie: nextCookie })
+})
+
+function removeProviderAccount(provider) {
+  deleteUserKv(accountKvKey(provider))
+  const legacyMap = readUserKv(KV_LEGACY_ACCOUNTS, null)
+  if (legacyMap && typeof legacyMap === "object" && provider in legacyMap) {
+    delete legacyMap[provider]
+    if (Object.keys(legacyMap).length === 0) deleteUserKv(KV_LEGACY_ACCOUNTS)
+    else writeUserKv(KV_LEGACY_ACCOUNTS, legacyMap)
+  }
+}
+
+function getAccountStatuses() {
+  return PROVIDERS.map((p) => toAccountStatus(p, getProviderAccount(p)))
+}
+
+function deadLinkKey(provider, shareId) {
+  const key = canonicalShareKey(provider, shareId)
+  return key ? `${KV_DEADLINK_PREFIX}${key}` : ""
+}
+
+function isShareDeadLink(provider, shareId) {
+  const key = deadLinkKey(provider, shareId)
+  if (!key) return false
+  try {
+    return Boolean(host.kv.get(key, { scope: "global" })?.found)
+  } catch {
+    return false
+  }
+}
+
+function markShareDeadLink(provider, shareId, reason = "") {
+  const key = deadLinkKey(provider, shareId)
+  if (!key) return
+  try {
+    host.kv.set(key, { reason: String(reason || "dead"), at: Date.now() }, { scope: "global", ttlSec: DEADLINK_TTL_SEC })
+  } catch {
+    // ignore
+  }
+}
+
+const RE_RETRYABLE_SHARE_ERROR =
+  /密码|提取码|访问码|接收码|口令|登[录陆]|凭证|账号|权限|cookie|token|password|passcode|access\s*code|receive_code|原盘|ISO|压缩包|限流|频繁|网络|超时|临时|暂时|稍后|繁忙|维护|服务端|服务器|网关|timeout|timed\s*out|rate\s*limit|too\s*many\s*requests|temporar|service\s*unavailable|\b(?:401|403|408|429|5\d\d|5xx)\b/i
+const RE_DEAD_SHARE_ERROR =
+  /已失效|不存在|已取消|已删除|已撤销|违规|无法访问|分享链接无效|分享内没有(?:可转存|可接收|文件)|没有可生成\s*STRM|未找到可播放的视频|expired|not\s*found|removed|revoked|cancelled/i
+
+function shouldMarkDeadLinkOnError(errMessage) {
+  const msg = String(errMessage || "").trim()
+  if (!msg || RE_RETRYABLE_SHARE_ERROR.test(msg)) return false
+  return RE_DEAD_SHARE_ERROR.test(msg)
+}
+
+function transferredItemKey(id) {
+  return `${KV_TRANSFERRED_ITEM_PREFIX}${id}`
+}
+
+function migrateLegacyTransferredOnce() {
+  const legacy = readUserKv(KV_LEGACY_TRANSFERRED, null)
+  if (!Array.isArray(legacy) || legacy.length === 0) {
+    if (legacy !== null) deleteUserKv(KV_LEGACY_TRANSFERRED)
+    return
+  }
+  const ids = []
+  for (const item of legacy) {
+    if (!item?.id) continue
+    writeUserKv(transferredItemKey(item.id), item)
+    ids.push(String(item.id))
+  }
+  if (typeof host.kv.list !== "function") {
+    const prevIdx = readUserKv(KV_TRANSFERRED_INDEX, [])
+    writeUserKv(KV_TRANSFERRED_INDEX, [...new Set([...ids, ...(Array.isArray(prevIdx) ? prevIdx : [])])])
+  }
+  deleteUserKv(KV_LEGACY_TRANSFERRED)
+}
+
+function saveTransferredRecord(record) {
+  if (!record?.id) return
+  migrateLegacyTransferredOnce()
+  writeUserKv(transferredItemKey(record.id), record)
+  if (typeof host.kv.list !== "function") {
+    const idx = readUserKv(KV_TRANSFERRED_INDEX, [])
+    const nextIdx = [String(record.id), ...(Array.isArray(idx) ? idx : []).filter((x) => x !== String(record.id))]
+    writeUserKv(KV_TRANSFERRED_INDEX, nextIdx.slice(0, 500))
+  }
+}
+
+function removeTransferredRecordKv(id) {
+  deleteUserKv(transferredItemKey(id))
+  if (typeof host.kv.list !== "function") {
+    const idx = readUserKv(KV_TRANSFERRED_INDEX, [])
+    if (Array.isArray(idx)) writeUserKv(KV_TRANSFERRED_INDEX, idx.filter((x) => x !== String(id)))
+  }
+}
+
+function listRawTransferredRecords() {
+  migrateLegacyTransferredOnce()
+  if (typeof host.kv.list === "function") {
+    const items = []
+    let cursor = ""
+    for (let page = 0; page < 10; page++) {
+      const res = host.kv.list({
+        scope: "user",
+        prefix: KV_TRANSFERRED_ITEM_PREFIX,
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      })
+      for (const entry of res?.items || []) {
+        if (entry?.value && typeof entry.value === "object") items.push(entry.value)
+      }
+      if (!res?.nextCursor) break
+      cursor = res.nextCursor
+    }
+    items.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+    return items
+  }
+  const idx = readUserKv(KV_TRANSFERRED_INDEX, [])
+  if (!Array.isArray(idx)) return []
+  const out = []
+  for (const id of idx) {
+    const rec = readUserKv(transferredItemKey(id), null)
+    if (rec && typeof rec === "object") out.push(rec)
+  }
+  out.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+  return out
+}
+
+function normalizeRelPath(p) {
+  return String(p || "").replace(/^\/+/, "").replace(/\/+/g, "/").trim()
+}
+
+function scanDiskStrmInventory(baseDir) {
+  if (typeof host.userHome?.list !== "function") return null
+  const safeBase = sanitizeRelDir(baseDir) || "云盘影视"
+  let topEntries
+  try {
+    topEntries = host.userHome.list(safeBase)
+  } catch {
+    return { strmFiles: new Map(), folderGroups: new Map() }
+  }
+  if (!Array.isArray(topEntries)) return { strmFiles: new Map(), folderGroups: new Map() }
+
+  const strmFiles = new Map()
+  const folderGroups = new Map()
+  const addStrm = (folderPath, entry) => {
+    const rel = normalizeRelPath(entry.path || `${folderPath}/${entry.name}`)
+    const info = {
+      path: rel,
+      name: String(entry.name || rel.split("/").pop() || ""),
+      folderPath,
+      modifiedAt: Number(entry.modifiedAt || 0),
+    }
+    strmFiles.set(rel, info)
+    if (!folderGroups.has(folderPath)) folderGroups.set(folderPath, [])
+    folderGroups.get(folderPath).push(info)
+  }
+
+  for (const entry of topEntries) {
+    const entryPath = normalizeRelPath(entry?.path || `${safeBase}/${entry?.name || ""}`)
+    if (!entry?.name) continue
+    if (!entry.isDir) {
+      if (entry.name.toLowerCase().endsWith(".strm")) addStrm(safeBase, { ...entry, path: entryPath })
+      continue
+    }
+    let children = []
+    try {
+      children = host.userHome.list(entryPath) || []
+    } catch {
+      children = []
+    }
+    for (const child of children) {
+      const childPath = normalizeRelPath(child?.path || `${entryPath}/${child?.name || ""}`)
+      if (!child?.name) continue
+      if (!child.isDir) {
+        if (child.name.toLowerCase().endsWith(".strm")) addStrm(entryPath, { ...child, path: childPath })
+      } else {
+        let subChildren = []
+        try {
+          subChildren = host.userHome.list(childPath) || []
+        } catch {
+          subChildren = []
+        }
+        for (const grand of subChildren) {
+          if (grand?.name && !grand.isDir && grand.name.toLowerCase().endsWith(".strm")) {
+            const grandPath = normalizeRelPath(grand.path || `${childPath}/${grand.name}`)
+            addStrm(entryPath, { ...grand, path: grandPath })
+          }
+        }
+      }
+    }
+  }
+  return { strmFiles, folderGroups }
+}
+
+function parseFolderDisplayMeta(folderName) {
+  const raw = String(folderName || "").trim()
+  const tmdbMatch = raw.match(/\{tmdb-(\d+)\}/i)
+  const tmdbId = tmdbMatch ? Number(tmdbMatch[1]) : 0
+  const withoutTmdb = raw.replace(/\s*\{tmdb-\d+\}\s*/gi, "").trim()
+  const yearMatch = withoutTmdb.match(/\((\d{4})\)\s*$/)
+  const year = yearMatch ? Number(yearMatch[1]) : 0
+  const title = withoutTmdb.replace(/\s*\(\d{4}\)\s*$/, "").trim() || raw
+  return { title, year, tmdbId }
+}
+
+function extractTopFolderUnderBase(strmPath, baseDir) {
+  const safeBase = normalizeRelPath(sanitizeRelDir(baseDir) || "云盘影视")
+  const norm = normalizeRelPath(strmPath)
+  if (!norm) return safeBase
+  if (norm.startsWith(`${safeBase}/`)) {
+    const rest = norm.slice(safeBase.length + 1)
+    const parts = rest.split("/").filter(Boolean)
+    if (parts.length >= 2) {
+      return `${safeBase}/${parts[0]}`
+    }
+    return safeBase
+  }
+  const parts = norm.split("/").filter(Boolean)
+  return parts.length >= 2 ? parts.slice(0, -1).join("/") : norm
+}
+
+function computeRecordSubfolders(files, baseDir) {
+  const safeBase = normalizeRelPath(sanitizeRelDir(baseDir) || "云盘影视")
+  const groups = new Map()
+  for (const f of files || []) {
+    if (!f?.strmPath) continue
+    const folderPath = extractTopFolderUnderBase(f.strmPath, safeBase)
+    if (!groups.has(folderPath)) groups.set(folderPath, [])
+    groups.get(folderPath).push(f)
+  }
+  const out = []
+  for (const [folderPath, list] of groups.entries()) {
+    const leafName = folderPath === safeBase ? safeBase : folderPath.split("/").pop() || folderPath
+    const meta = parseFolderDisplayMeta(leafName)
+    const isTv = list.some(
+      (f) => /\/Season\s+\d+\//i.test(String(f.strmPath || "")) || /\bS\d{2}E\d{2}\b/i.test(String(f.strmPath || ""))
+    )
+    out.push({
+      folderPath,
+      folderName: leafName,
+      title: meta.title,
+      year: meta.year,
+      tmdbId: meta.tmdbId,
+      mediaType: isTv ? "tv" : "movie",
+      fileCount: list.length,
+    })
+  }
+  return out
+}
+
+function attachItemSubfolders(items, baseDir) {
+  return (items || []).map((item) => ({
+    ...item,
+    subfolders: computeRecordSubfolders(item?.files, baseDir),
+  }))
+}
+
+function hydrateItemsWithHostMedia(items, baseDir = "云盘影视") {
+  const withSubfolders = attachItemSubfolders(items, baseDir)
+  if (!Array.isArray(withSubfolders) || withSubfolders.length === 0 || typeof host.ext?.media?.list !== "function") {
+    return withSubfolders
+  }
+  const samplePathToItemIdx = new Map()
+  const queryPaths = []
+  for (let i = 0; i < withSubfolders.length; i++) {
+    const firstPath = withSubfolders[i]?.files?.[0]?.strmPath
+    if (firstPath) {
+      const norm = normalizeRelPath(firstPath)
+      samplePathToItemIdx.set(norm, i)
+      samplePathToItemIdx.set(`/${norm}`, i)
+      if (queryPaths.length < 90) queryPaths.push(norm)
+    }
+  }
+  if (queryPaths.length === 0) return withSubfolders
+  let mediaPage
+  try {
+    mediaPage = host.ext.media.list({ paths: queryPaths, limit: 100 })
+  } catch {
+    return withSubfolders
+  }
+  const matchedByIdx = new Map()
+  for (const m of mediaPage?.items || []) {
+    if (!m?.id) continue
+    const mPath = normalizeRelPath(m.path || "")
+    const idx = samplePathToItemIdx.get(mPath) ?? samplePathToItemIdx.get(`/${mPath}`)
+    if (idx === undefined || matchedByIdx.has(idx)) continue
+    const isEpisode = String(m.itemType || "") === "Episode"
+    const targetMediaId = isEpisode && Number(m.seriesId) > 0 ? Number(m.seriesId) : Number(m.id)
+    const targetType = isEpisode && Number(m.seriesId) > 0 ? "Series" : String(m.itemType || "Movie")
+    const hostTmdbId = Number(m.tmdbId || m.topTmdbId || m.parentTmdbId || 0) || 0
+    matchedByIdx.set(idx, {
+      mediaId: targetMediaId,
+      episodeMediaId: isEpisode ? Number(m.id) : 0,
+      mediaItemType: targetType,
+      hostTmdbId,
+      poster: String(m.poster || ""),
+    })
+  }
+  return withSubfolders.map((item, idx) => {
+    const hit = matchedByIdx.get(idx)
+    return hit
+      ? {
+          ...item,
+          mediaId: hit.mediaId,
+          episodeMediaId: hit.episodeMediaId,
+          mediaItemType: hit.mediaItemType,
+          hostTmdbId: hit.hostTmdbId,
+          poster: hit.poster || item.poster || "",
+        }
+      : item
+  })
+}
+
+function getReconciledTransferredList(settings) {
+  const rawRecords = listRawTransferredRecords()
+  const inventory = scanDiskStrmInventory(settings.strmBaseDir)
+
+  if (!inventory) {
+    if (typeof host.userHome?.stat === "function") {
+      const kept = []
+      for (const rec of rawRecords) {
+        const liveFiles = (rec.files || []).filter((f) => {
+          try {
+            return Boolean(host.userHome.stat(f.strmPath))
+          } catch {
+            return false
+          }
+        })
+        if (liveFiles.length === 0) {
+          removeTransferredRecordKv(rec.id)
+          continue
+        }
+        if (liveFiles.length !== (rec.files || []).length) {
+          const updated = { ...rec, files: liveFiles, fileCount: liveFiles.length }
+          saveTransferredRecord(updated)
+          kept.push(updated)
+        } else {
+          kept.push(rec)
+        }
+      }
+      return hydrateItemsWithHostMedia(kept, settings.strmBaseDir)
+    }
+    return hydrateItemsWithHostMedia(rawRecords, settings.strmBaseDir)
+  }
+
+  const coveredPaths = new Set()
+  const reconciled = []
+
+  for (const rec of rawRecords) {
+    const recFiles = Array.isArray(rec.files) ? rec.files : []
+    const liveFiles = recFiles.filter((f) => inventory.strmFiles.has(normalizeRelPath(f?.strmPath)))
+    if (liveFiles.length === 0) {
+      removeTransferredRecordKv(rec.id)
+      continue
+    }
+    for (const f of liveFiles) coveredPaths.add(normalizeRelPath(f.strmPath))
+    if (liveFiles.length !== recFiles.length) {
+      const updated = { ...rec, files: liveFiles, fileCount: liveFiles.length }
+      saveTransferredRecord(updated)
+      reconciled.push(updated)
+    } else {
+      reconciled.push(rec)
+    }
+  }
+
+  for (const [folderPath, strmList] of inventory.folderGroups.entries()) {
+    const uncovered = strmList.filter((s) => !coveredPaths.has(s.path))
+    if (uncovered.length === 0) continue
+
+    let detectedProvider = ""
+    const diskFiles = uncovered.map((s) => {
+      let fid = ""
+      if (typeof host.userHome?.read === "function") {
+        try {
+          const parsed = parseStrmSignedParams(host.userHome.read(s.path))
+          if (parsed?.provider && !detectedProvider) detectedProvider = parsed.provider
+          if (parsed?.fid) fid = parsed.fid
+        } catch {
+          // ignore
+        }
+      }
+      return { fid, filename: s.name, strmPath: s.path }
+    })
+
+    const leafName = folderPath.split("/").pop() || folderPath
+    const meta = parseFolderDisplayMeta(leafName)
+    const isTv = uncovered.some((s) => /\/Season\s+\d+\//i.test(s.path) || /\bS\d{2}E\d{2}\b/i.test(s.name))
+    const latestMod = uncovered.reduce((mx, s) => Math.max(mx, s.modifiedAt || 0), 0)
+
+    reconciled.push({
+      id: `disk:${folderPath}`,
+      provider: detectedProvider || "cloud",
+      providerLabel: detectedProvider ? providerLabel(detectedProvider) : "本地 .strm",
+      shareId: "",
+      title: meta.title,
+      year: meta.year,
+      tmdbId: meta.tmdbId,
+      mediaType: isTv ? "tv" : "movie",
+      fileCount: diskFiles.length,
+      files: diskFiles,
+      createdAt: latestMod || 0,
+      fromDiskScan: true,
+    })
+  }
+
+  reconciled.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+  return hydrateItemsWithHostMedia(reconciled, settings.strmBaseDir)
+}
+
+function normalizeLibDirPath(raw) {
+  const clean = sanitizeRelDir(raw)
+  return clean ? `/${clean}` : "/"
+}
+
+function isSameOrAncestorPath(ancestorPath, childPath) {
+  const anc = normalizeLibDirPath(ancestorPath)
+  const ch = normalizeLibDirPath(childPath)
+  return anc === "/" || anc === ch || ch.startsWith(`${anc}/`)
+}
+
+function ensureAndScanCloudLibrary(settings) {
+  try {
+    return host.ext.library.ensureAndScan({
+      name: settings.cloudLibraryName,
+      path: settings.strmBaseDir,
+    })
+  } catch (err) {
+    if (typeof host.ext?.library?.list === "function" && typeof host.ext?.library?.scan === "function") {
+      try {
+        const libs = host.ext.library.list() || []
+        const targetPath = normalizeLibDirPath(settings.strmBaseDir)
+        const covering = libs
+          .filter((l) => l?.id && isSameOrAncestorPath(l.path || "", targetPath))
+          .sort((a, b) => String(b.path || "").length - String(a.path || "").length)[0]
+        if (covering) {
+          host.ext.library.scan(Number(covering.id))
+          return covering
+        }
+      } catch (fallbackErr) {
+        host.log.warn("parent library scan fallback failed", {
+          error: String(fallbackErr?.message || fallbackErr),
+        })
+      }
+    }
+    throw err
+  }
+}
+
+function containsHan(s) {
+  return /[\u4e00-\u9fff]/.test(String(s || ""))
+}
+
+function candidateYear(c) {
+  const py = Number(c?.ProductionYear || c?.year || 0)
+  if (py > 0) return py
+  const rd = String(c?.ReleaseDate || c?.releaseDate || "")
+  if (rd.length >= 4) {
+    const y = Number(rd.slice(0, 4))
+    if (Number.isFinite(y) && y > 0) return y
+  }
+  return 0
+}
+
+function pickBestTmdbCandidate(candidates, wantYear, rawTitle) {
+  const wantsBonus = isBonusOrAdFile(rawTitle)
+  const filtered = candidates.filter((c) => {
+    if (wantsBonus) return true
+    const t = String(c?.Title || c?.title || "")
+    const ot = String(c?.OriginalTitle || c?.originalTitle || "")
+    return !isBonusOrAdFile(t) && !isBonusOrAdFile(ot)
+  })
+  if (filtered.length === 0) return null
+  if (wantYear > 0) {
+    const exact = filtered.find((c) => candidateYear(c) === wantYear)
+    if (exact) return exact
+    const near = filtered.find((c) => {
+      const y = candidateYear(c)
+      return y > 0 && Math.abs(y - wantYear) <= 1
+    })
+    if (near) return near
+  }
+  return filtered[0]
+}
+
+function resolveTmdbMetadata({ rawTitle, year = 0, kind = "movie", fallbackTitle = "" }) {
+  const cleaned = cleanMediaTitle(rawTitle)
+  const baseTitle = cleaned.title || String(rawTitle || "").trim()
+  const baseYear = year || cleaned.year || 0
+  const queries = []
+  const addQuery = (q) => {
+    const t = String(q || "").replace(/^[ \-_·.|丨｜/:：]+|[ \-_·.|丨｜/:：]+$/g, "").trim()
+    if (t && !queries.some((ex) => ex.toLowerCase() === t.toLowerCase())) queries.push(t)
+  }
+
+  const seasonStripped = stripSeasonSuffix(baseTitle)
+  const hasLaterSeason = kind === "tv" && (extractSeasonFromText(rawTitle) >= 2 || (seasonStripped && seasonStripped !== baseTitle))
+  if (kind === "tv" && seasonStripped && seasonStripped !== baseTitle) addQuery(seasonStripped)
+  addQuery(baseTitle)
+  if (seasonStripped) {
+    const fields = seasonStripped.split(/\s+/).filter(Boolean)
+    if (fields.length >= 2 && containsHan(fields[0]) && !containsHan(fields[1])) addQuery(fields[0])
+    if (kind === "tv") {
+      const colonIdx = seasonStripped.search(/[:：]/)
+      if (colonIdx > 0) {
+        const prefix = seasonStripped.slice(0, colonIdx).trim()
+        if ([...prefix].length >= 2) addQuery(prefix)
+      }
+    }
+  }
+  if (fallbackTitle) addQuery(cleanMediaTitle(fallbackTitle).title || fallbackTitle)
+
+  const searchYear = kind === "tv" && hasLaterSeason ? 0 : baseYear
+  for (const q of queries) {
+    const attemptYears = searchYear > 0 ? [searchYear, 0] : [0]
+    for (const y of attemptYears) {
+      try {
+        const resolved = host.ext.media.resolveMetadata({ title: q, year: y > 0 ? y : undefined, kind })
+        if (!Array.isArray(resolved) || resolved.length === 0) continue
+        const sameKind = resolved.filter((c) => {
+          const ck = String(c?.Kind || c?.mediaType || "").toLowerCase()
+          return !ck || ck === kind
+        })
+        const picked = pickBestTmdbCandidate(sameKind, y, rawTitle)
+        if (!picked) continue
+        return {
+          title: String(picked.Title || picked.title || picked.OriginalTitle || q),
+          year: candidateYear(picked) || baseYear,
+          tmdbId: Number(picked.ID || picked.tmdbId || 0) || 0,
+          mediaType: kind,
+        }
+      } catch (err) {
+        host.log.warn("resolveMetadata fallback", { query: q, error: String(err?.message || err) })
+      }
+    }
+  }
+  return { title: baseTitle, year: baseYear, tmdbId: 0, mediaType: kind }
+}
+
+function ensureUserHomeDir(relDir) {
+  const parts = String(relDir || "").split("/").filter(Boolean)
+  let acc = ""
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part
+    host.userHome.mkdir(acc)
+  }
+}
+
+function ensureUniqueVariantTarget(baseArgs, usedPaths) {
+  let target = buildStrmTarget(baseArgs)
+  if (!usedPaths || !usedPaths.has(target.path)) {
+    usedPaths?.add(target.path)
+    return target
+  }
+  const stemHint = fileStem(baseArgs.originalFilename || "")
+  for (let seq = 2; seq <= 999; seq++) {
+    const nextVariant = baseArgs.variantLabel
+      ? `${baseArgs.variantLabel} ${seq}`
+      : stemHint && seq === 2
+        ? stemHint
+        : `Part ${seq}`
+    target = buildStrmTarget({ ...baseArgs, variantLabel: nextVariant })
+    if (!usedPaths.has(target.path)) {
+      usedPaths.add(target.path)
+      return target
+    }
+  }
+  usedPaths.add(target.path)
+  return target
+}
+
+function writeStrmEntry(provider, settings, { mediaType, title, year, tmdbId, season, episode, video, variantLabel = "", usedPaths = null }) {
+  const target = ensureUniqueVariantTarget(
+    {
+      baseDir: settings.strmBaseDir,
+      mediaType,
+      title,
+      year,
+      tmdbId,
+      season,
+      episode,
+      originalFilename: video.filename,
+      variantLabel,
+    },
+    usedPaths
+  )
+  const signedUrl = host.serve.signUrl(
+    "stream",
+    { provider, fid: video.fid },
+    { pathSuffix: target.streamSuffix, permanent: true }
+  )
+  ensureUserHomeDir(target.dir)
+  host.userHome.write(target.path, signedUrl + "\n")
+  return { fid: video.fid, filename: video.filename, strmPath: target.path }
+}
+
+function writeMovieCollection(provider, settings, shareTitle, cleanedHint, videos, checkCancelled, usedPaths, onFileWritten) {
+  const entries = videos.map((v) => {
+    const mv = extractMovieIdentityForVideo(v)
+    return { video: v, primaryTitle: mv.title, year: mv.year }
+  })
+  entries.sort((a, b) => {
+    if (a.year !== b.year) {
+      if (a.year === 0) return 1
+      if (b.year === 0) return -1
+      return a.year - b.year
+    }
+    return naturalCompare(a.video.filename, b.video.filename)
+  })
+
+  const lookupCache = new Map()
+  const resolvedEntries = []
+  let firstMeta = null
+
+  for (const entry of entries) {
+    checkCancelled()
+    const key = `${entry.primaryTitle.toLowerCase()}|${entry.year}`
+    let meta = lookupCache.get(key)
+    if (!meta) {
+      meta = resolveTmdbMetadata({
+        rawTitle: entry.primaryTitle || cleanedHint || shareTitle,
+        year: entry.year,
+        kind: "movie",
+      })
+      lookupCache.set(key, meta)
+    }
+    if (!firstMeta) firstMeta = meta
+    const effectiveTitle = meta.title || entry.primaryTitle || cleanedHint || shareTitle
+    const movieGroupKey = `${effectiveTitle.toLowerCase()}|${meta.year || 0}|${meta.tmdbId || 0}`
+    resolvedEntries.push({ entry, meta, effectiveTitle, movieGroupKey })
+  }
+
+  const groupedIndices = new Map()
+  resolvedEntries.forEach((re, idx) => {
+    if (!groupedIndices.has(re.movieGroupKey)) groupedIndices.set(re.movieGroupKey, [])
+    groupedIndices.get(re.movieGroupKey).push(idx)
+  })
+  const variantByIdx = new Array(resolvedEntries.length).fill("")
+  for (const indices of groupedIndices.values()) {
+    if (indices.length > 1) {
+      const labels = allocateMovieVariantLabels(indices.map((i) => resolvedEntries[i].entry.video))
+      indices.forEach((entryIdx, k) => {
+        variantByIdx[entryIdx] = labels[k]
+      })
+    }
+  }
+
+  const writtenFiles = []
+  for (let i = 0; i < resolvedEntries.length; i++) {
+    checkCancelled()
+    const { entry, meta, effectiveTitle } = resolvedEntries[i]
+    const written = writeStrmEntry(provider, settings, {
+      mediaType: "movie",
+      title: effectiveTitle,
+      year: meta.year,
+      tmdbId: meta.tmdbId,
+      season: 1,
+      episode: 0,
+      video: entry.video,
+      variantLabel: variantByIdx[i],
+      usedPaths,
+    })
+    writtenFiles.push(written)
+    onFileWritten?.(written)
+  }
+
+  return {
+    writtenFiles,
+    title: cleanedHint || firstMeta?.title || shareTitle,
+    year: firstMeta?.year || 0,
+    tmdbId: firstMeta?.tmdbId || 0,
+    mediaType: "movie",
+  }
+}
+
+function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle, preferredYear, videos, checkCancelled, usedPaths, onFileWritten) {
+  const meta = resolveTmdbMetadata({
+    rawTitle: hintTitle,
+    year: preferredYear,
+    kind: mode === "tv" ? "tv" : "movie",
+    fallbackTitle: fallbackFileTitle,
+  })
+
+  const ordered = [...videos]
+  if (mode === "tv") {
+    ordered.sort((a, b) => {
+      const ea = extractSeasonEpisodeClassified(a.filename, a.relDir || "")
+      const eb = extractSeasonEpisodeClassified(b.filename, b.relDir || "")
+      const sa = ea.season || 1
+      const sb = eb.season || 1
+      if (sa !== sb) return sa - sb
+      if (ea.episode !== eb.episode) {
+        if (ea.episode <= 0) return 1
+        if (eb.episode <= 0) return -1
+        return ea.episode - eb.episode
+      }
+      return naturalCompare(a.filename, b.filename)
+    })
+  } else {
+    ordered.sort((a, b) => naturalCompare(a.filename, b.filename))
+  }
+
+  let variantLabels = new Array(ordered.length).fill("")
+  const episodePlan = []
+  if (mode !== "tv") {
+    variantLabels = allocateMovieVariantLabels(ordered)
+  } else {
+    const epBuckets = new Map()
+    for (let i = 0; i < ordered.length; i++) {
+      const v = ordered[i]
+      const se = extractSeasonEpisodeClassified(v.filename, v.relDir || "")
+      const season = se.season || 1
+      const ep = se.episode <= 0 ? i + 1 : se.episode
+      episodePlan.push({ season, ep })
+      const key = `${season}:${ep}`
+      if (!epBuckets.has(key)) epBuckets.set(key, [])
+      epBuckets.get(key).push(i)
+    }
+    for (const indices of epBuckets.values()) {
+      if (indices.length > 1) {
+        const labels = allocateMovieVariantLabels(indices.map((idx) => ordered[idx]))
+        indices.forEach((idx, k) => {
+          variantLabels[idx] = labels[k]
+        })
+      }
+    }
+  }
+
+  const writtenFiles = []
+  for (let i = 0; i < ordered.length; i++) {
+    checkCancelled()
+    const v = ordered[i]
+    const season = mode === "tv" ? episodePlan[i].season : 1
+    const ep = mode === "tv" ? episodePlan[i].ep : 0
+    const written = writeStrmEntry(provider, settings, {
+      mediaType: mode === "tv" ? "tv" : "movie",
+      title: meta.title || hintTitle,
+      year: meta.year,
+      tmdbId: meta.tmdbId,
+      season,
+      episode: ep,
+      video: v,
+      variantLabel: variantLabels[i],
+      usedPaths,
+    })
+    writtenFiles.push(written)
+    onFileWritten?.(written)
+  }
+
+  return {
+    writtenFiles,
+    title: meta.title || hintTitle,
+    year: meta.year,
+    tmdbId: meta.tmdbId,
+    mediaType: mode === "tv" ? "tv" : "movie",
+  }
+}
+
+function writeClassifiedVideosGroup(provider, settings, shareTitle, videos, checkCancelled, usedPaths, onFileWritten) {
+  const classified = classifyTransferVideos(shareTitle, videos)
+  if (classified.mode === "mixed") {
+    const mvOut = writeMovieCollection(provider, settings, shareTitle, classified.cleanedHint, classified.movieVideos, checkCancelled, usedPaths, onFileWritten)
+    const tvOut = writeSingleGroup(provider, settings, "tv", classified.tvHint || classified.cleanedHint || shareTitle, "", 0, classified.tvVideos, checkCancelled, usedPaths, onFileWritten)
+    return {
+      writtenFiles: [...mvOut.writtenFiles, ...tvOut.writtenFiles],
+      title: classified.cleanedHint || mvOut.title || shareTitle,
+      year: mvOut.year || tvOut.year,
+      tmdbId: mvOut.tmdbId || tvOut.tmdbId,
+      mediaType: "movie",
+    }
+  }
+  if (classified.mode === "movie_collection") {
+    return writeMovieCollection(provider, settings, shareTitle, classified.cleanedHint, classified.videos, checkCancelled, usedPaths, onFileWritten)
+  }
+  return writeSingleGroup(
+    provider,
+    settings,
+    classified.mode,
+    classified.cleanedHint || shareTitle,
+    classified.fallbackFileTitle || "",
+    classified.preferredYear || 0,
+    classified.videos,
+    checkCancelled,
+    usedPaths,
+    onFileWritten
+  )
+}
+
+function stripShareHashSuffix(dirTitle) {
+  const title = String(dirTitle || "").trim()
+  const suffix = /_([a-z0-9-]+)$/i.exec(title)
+  if (
+    suffix &&
+    (/^[a-f0-9]{6,}$/i.test(suffix[1]) ||
+      /^[a-z]{6,8}$/i.test(suffix[1]) ||
+      (/[a-z]/i.test(suffix[1]) && /\d/.test(suffix[1]) && suffix[1].length >= 5))
+  ) {
+    return title.slice(0, suffix.index) || title
+  }
+  return title
+}
+
+const POSTER_CACHE_TTL_SEC = 86400
+const SEARCH_CACHE_TTL_SEC = 300
+const MAX_POSTER_LOOKUPS_PER_SEARCH = 15
+
+function readCacheJson(key) {
+  if (typeof host.cache?.get !== "function") return null
+  try {
+    const res = host.cache.get(key)
+    if (!res || !res.found || !res.value) return null
+    return JSON.parse(res.value)
+  } catch {
+    return null
+  }
+}
+
+function writeCacheJson(key, value, ttlSec = POSTER_CACHE_TTL_SEC) {
+  if (typeof host.cache?.put !== "function") return
+  try {
+    host.cache.put(key, JSON.stringify(value), { ttlSec })
+  } catch {
+    // best-effort cache
+  }
+}
+
+const POSTER_TITLE_PREFIX_RE =
+  /^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/
+const LEADING_SYMBOL_RE = /^[^\p{L}\p{N}]+/u
+
+function stripTitleDecorAndPrefix(text) {
+  return String(text || "")
+    .trim()
+    .replace(LEADING_SYMBOL_RE, "")
+    .replace(POSTER_TITLE_PREFIX_RE, "")
+    .replace(LEADING_SYMBOL_RE, "")
+    .replace(POSTER_TITLE_PREFIX_RE, "")
+    .trim()
+}
+
+function extractPosterQueryVariants(rawTitle, fallbackTitle = "") {
+  const stripped = stripTitleDecorAndPrefix(rawTitle || fallbackTitle || "")
+  const cleaned = cleanMediaTitle(stripped || fallbackTitle || "")
+  const base = stripTitleDecorAndPrefix(cleaned.title || fallbackTitle || "").replace(/\s+/g, " ").trim()
+  const variants = []
+  const push = (t) => {
+    const s = String(t || "").trim()
+    if (s && s.length >= 2 && !variants.includes(s)) variants.push(s)
+  }
+  push(base)
+  // Handle bilingual "中文名 English/Japanese/Korean Title" patterns.
+  const bilingualLead = /^([\u4e00-\u9fff0-9：:·\-]+)\s+[A-Za-z\u3040-\u30ff\uac00-\ud7af]/.exec(base)
+  if (bilingualLead?.[1]) {
+    push(bilingualLead[1])
+  }
+  // Handle "TitleA TitleB" collection titles or "Title ActorName" suffixes.
+  if (base.includes(" ")) {
+    push(base.split(" ")[0])
+  }
+  return { variants, year: Number(cleaned.year) || 0 }
+}
+
+function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
+  const { variants, year: parsedYear } = extractPosterQueryVariants(rawTitle, fallbackTitle)
+  const wantYear = Number(year || parsedYear) || 0
+  const primaryTitle = variants[0] || ""
+  if (!primaryTitle) return { poster: "", displayTitle: "", year: wantYear }
+
+  for (const queryTitle of variants) {
+    const normKey = queryTitle.toLowerCase()
+    const cached = readCacheJson(`cloud:poster:${normKey}`)
+    if (cached && typeof cached === "object" && cached.poster) {
+      return {
+        poster: String(cached.poster || ""),
+        displayTitle: String(cached.displayTitle || queryTitle),
+        year: Number(cached.year || wantYear) || 0,
+      }
+    }
+  }
+
+  let poster = ""
+  let displayTitle = primaryTitle
+  let resolvedYear = wantYear
+  if (typeof host.ext?.media?.resolveMetadata === "function") {
+    for (const queryTitle of variants) {
+      try {
+        const candidates = host.ext.media.resolveMetadata({ title: queryTitle, year: wantYear || undefined }) || []
+        const best = pickBestTmdbCandidate(candidates, wantYear, rawTitle || queryTitle)
+        if (best) {
+          const bestPoster = String(best.PosterURL || best.posterUrl || best.poster || "")
+          if (bestPoster) {
+            poster = bestPoster
+            if (best.Title || best.title) displayTitle = String(best.Title || best.title)
+            const bestYear = candidateYear(best)
+            if (bestYear) resolvedYear = bestYear
+            writeCacheJson(`cloud:poster:${queryTitle.toLowerCase()}`, { poster, displayTitle, year: resolvedYear }, POSTER_CACHE_TTL_SEC)
+            break
+          }
+        }
+      } catch {
+        // metadata lookup is best-effort
+      }
+    }
+  }
+
+  const entry = { poster, displayTitle, year: resolvedYear }
+  writeCacheJson(`cloud:poster:${primaryTitle.toLowerCase()}`, entry, poster ? POSTER_CACHE_TTL_SEC : 3600)
+  return entry
+}
+
+function enrichItemsFromPosterCacheOnly(items, fallbackKeyword = "") {
+  if (!Array.isArray(items) || items.length === 0) return []
+  const memo = new Map()
+  return items.map((item) => {
+    const rawTitle = String(item?.title || "").trim()
+    const { variants, year: keyYear } = extractPosterQueryVariants(rawTitle, fallbackKeyword)
+    const primaryTitle = variants[0] || rawTitle
+    const primaryKey = primaryTitle.toLowerCase()
+
+    let meta = null
+    for (const v of variants) {
+      const hit = memo.get(v.toLowerCase())
+      if (hit && hit.poster) {
+        meta = hit
+        break
+      }
+    }
+    if (!meta) {
+      meta = memo.get(primaryKey) || null
+    }
+    if (!meta) {
+      for (const v of variants) {
+        const cached = readCacheJson(`cloud:poster:${v.toLowerCase()}`)
+        if (cached && typeof cached === "object" && cached.poster) {
+          meta = {
+            poster: String(cached.poster || ""),
+            displayTitle: String(cached.displayTitle || v),
+            year: Number(cached.year || keyYear) || 0,
+          }
+          break
+        }
+      }
+      if (!meta) {
+        meta = { poster: "", displayTitle: primaryTitle, year: keyYear }
+      }
+      memo.set(primaryKey, meta)
+      if (meta.poster && meta.displayTitle) {
+        memo.set(meta.displayTitle.toLowerCase(), meta)
+      }
+    }
+
+    return {
+      ...item,
+      poster: String(item.poster || meta.poster || ""),
+      displayTitle: String(item.displayTitle || meta.displayTitle || primaryTitle),
+      year: Number(item.year || meta.year || 0) || 0,
+    }
+  })
+}
+
+function enrichItemsWithPosters(items, fallbackKeyword = "") {
+  if (!Array.isArray(items) || items.length === 0) return []
+  const memo = new Map()
+  let lookupBudget = MAX_POSTER_LOOKUPS_PER_SEARCH
+  const posterDeadline = Date.now() + 4500
+
+  return items.map((item) => {
+    const rawTitle = String(item?.title || "").trim()
+    const { variants, year: keyYear } = extractPosterQueryVariants(rawTitle, fallbackKeyword)
+    const primaryTitle = variants[0] || rawTitle
+    const primaryKey = primaryTitle.toLowerCase()
+
+    let meta = null
+    for (const v of variants) {
+      const hit = memo.get(v.toLowerCase())
+      if (hit && hit.poster) {
+        meta = hit
+        break
+      }
+    }
+    if (!meta) {
+      meta = memo.get(primaryKey) || null
+    }
+    if (!meta) {
+      for (const v of variants) {
+        const cached = readCacheJson(`cloud:poster:${v.toLowerCase()}`)
+        if (cached && typeof cached === "object" && cached.poster) {
+          meta = {
+            poster: String(cached.poster || ""),
+            displayTitle: String(cached.displayTitle || v),
+            year: Number(cached.year || keyYear) || 0,
+          }
+          break
+        }
+      }
+      if (!meta && lookupBudget > 0 && primaryKey && Date.now() < posterDeadline) {
+        lookupBudget -= 1
+        meta = resolvePosterMetaForTitle(rawTitle, keyYear, fallbackKeyword)
+      }
+      if (!meta) {
+        meta = { poster: "", displayTitle: primaryTitle, year: keyYear }
+      }
+      memo.set(primaryKey, meta)
+      if (meta.poster && meta.displayTitle) {
+        memo.set(meta.displayTitle.toLowerCase(), meta)
+      }
+    }
+
+    return {
+      ...item,
+      poster: String(item.poster || meta.poster || ""),
+      displayTitle: String(item.displayTitle || meta.displayTitle || primaryTitle),
+      year: Number(item.year || meta.year || 0) || 0,
+    }
+  })
+}
+
+function listActiveTransferJobs() {
+  try {
+    return (host.jobs.list({ jobId: "transfer", limit: 30 }) || []).filter(
+      (j) => j.status === "queued" || j.status === "running"
+    )
+  } catch {
+    return []
+  }
+}
+
+function resolveExternalSearchKeyword(rawKeyword) {
+  const kw = String(rawKeyword || "").trim()
+  const tmdbMatch = kw.match(/^(?:tmdb|themoviedb)\s*[:：#\-]\s*(\d+)$/i)
+  if (tmdbMatch && typeof host.ext?.media?.list === "function") {
+    try {
+      const hit = host.ext.media.list({ tmdbId: tmdbMatch[1], limit: 1 })?.items?.[0]
+      if (hit?.title) return String(hit.title)
+    } catch {
+      // ignore
+    }
+  }
+  return kw
+}
+
+export default {
+  actions: {
+    async getAccounts() {
+      return {
+        accounts: getAccountStatuses(),
+        activeJobs: listActiveTransferJobs(),
+      }
+    },
+
+    async startQRLogin(payload) {
+      const provider = String(payload?.provider || "").trim()
+      if (!isSupportedProvider(provider)) throw new Error(`不支持的网盘类型: ${provider}`)
+      let qr
+      if (provider === "quark") qr = await startQuarkQRLogin()
+      else if (provider === "115") qr = await startPan115QRLogin()
+      else if (provider === "guangya") qr = await startGuangyaQRLogin()
+      else throw new Error(`不支持的扫码网盘类型: ${provider}`)
+
+      const sessionId = host.crypto.randomHex(12)
+      writeUserKv(`${KV_QR_PREFIX}${sessionId}`, qr, 360)
+      return {
+        sessionId,
+        provider,
+        qrImageDataUri: qr.qrImageDataUri,
+        qrContent: qr.qrContent,
+        status: "pending",
+        message: qr.message,
+      }
+    },
+
+    async pollQRLogin(payload) {
+      const sessionId = String(payload?.sessionId || "").trim()
+      if (!sessionId) throw new Error("缺少 sessionId")
+      const session = readUserKv(`${KV_QR_PREFIX}${sessionId}`)
+      if (!session) return { status: "expired", message: "二维码会话已过期" }
+
+      let res
+      if (session.provider === "quark") res = await pollQuarkQRLogin(session)
+      else if (session.provider === "115") res = await pollPan115QRLogin(session)
+      else if (session.provider === "guangya") res = await pollGuangyaQRLogin(session)
+      else return { status: "error", message: "不支持的扫码协议" }
+
+      if (res.status === "confirmed" && res.account) {
+        const status = saveAccount(session.provider, res.account)
+        deleteUserKv(`${KV_QR_PREFIX}${sessionId}`)
+        return { status: "confirmed", message: res.message, account: status, accounts: getAccountStatuses() }
+      }
+      return res
+    },
+
+    async importCookie(payload) {
+      const provider = String(payload?.provider || "").trim()
+      const credential = String(payload?.cookie || payload?.token || "").trim()
+      const refreshToken = String(payload?.refreshToken || "").trim()
+      if (!isSupportedProvider(provider)) throw new Error(`不支持的网盘类型: ${provider}`)
+
+      let account
+      if (provider === "quark") account = await verifyQuarkCookie(credential)
+      else if (provider === "115") account = await verifyPan115Cookie(credential)
+      else account = await verifyGuangyaToken(credential, refreshToken)
+      const saved = saveAccount(provider, account)
+      return { ...saved, accounts: getAccountStatuses() }
+    },
+
+    async logoutAccount(payload) {
+      removeProviderAccount(String(payload?.provider || "").trim())
+      return { ok: true, accounts: getAccountStatuses() }
+    },
+
+    async refreshAccounts() {
+      const quarkAcc = getProviderAccount("quark")
+      if (quarkAcc?.cookie) {
+        try {
+          saveAccount("quark", await verifyQuarkCookie(quarkAcc.cookie))
+        } catch {
+          // ignore
+        }
+      }
+      const pan115Acc = getProviderAccount("115")
+      if (pan115Acc?.cookie) {
+        try {
+          saveAccount("115", await verifyPan115Cookie(pan115Acc.cookie, pan115Acc.nickname || ""))
+        } catch {
+          // ignore
+        }
+      }
+      const guangyaAcc = getProviderAccount("guangya")
+      if (guangyaAcc?.accessToken || guangyaAcc?.refreshToken) {
+        try {
+          saveAccount("guangya", await verifyGuangyaToken(guangyaAcc.accessToken || "", guangyaAcc.refreshToken || ""))
+        } catch {
+          // ignore
+        }
+      }
+      return { accounts: getAccountStatuses() }
+    },
+
+    async search(payload) {
+      const rawKeyword = String(payload?.keyword || "").trim()
+      const driveFilter = String(payload?.driveType || "all").trim()
+      const sort = String(payload?.sort || "default").trim()
+      const page = Math.max(1, Number(payload?.page) || 1)
+      const cursor = payload?.cursor && typeof payload.cursor === "object" ? payload.cursor : null
+      const accounts = getAccountStatuses()
+      const activeJobs = listActiveTransferJobs()
+      if (!rawKeyword) return { items: [], hasMore: false, nextCursor: null, accounts, activeJobs }
+
+      const settings = normalizeSettings(host.settings.all())
+      const transferredByShareKey = new Map()
+      for (const rec of getReconciledTransferredList(settings)) {
+        if (rec.provider && rec.shareId) {
+          const sk = canonicalShareKey(rec.provider, rec.shareId)
+          if (sk && !transferredByShareKey.has(sk)) transferredByShareKey.set(sk, rec)
+        }
+      }
+
+      // Direct share link pasted into search box -> synthesize a ready-to-import poster card.
+      const directShare = parseShareLink(rawKeyword)
+      if (directShare) {
+        if (driveFilter !== "all" && driveFilter !== directShare.provider) {
+          return { items: [], total: 0, hasMore: false, nextCursor: null, accounts, activeJobs }
+        }
+        const sk = canonicalShareKey(directShare.provider, directShare.shareId)
+        const existing = sk ? transferredByShareKey.get(sk) : null
+        const directItem = {
+          shareKey: sk || `${directShare.provider}:${directShare.shareId}`,
+          title: existing?.title || `${providerLabel(directShare.provider)}分享链接`,
+          displayTitle: existing?.title || `${providerLabel(directShare.provider)}分享链接`,
+          link: directShare.rawUrl,
+          password: directShare.password || "",
+          driveType: directShare.provider,
+          driveLabel: providerLabel(directShare.provider),
+          shareId: directShare.shareId,
+          tags: ["分享链接"],
+          channel: "直接链接",
+          isDirectLink: true,
+          transferred: existing
+            ? { id: existing.id, title: existing.title, mediaId: Number(existing.mediaId || 0) }
+            : null,
+        }
+        const items = enrichItemsWithPosters([directItem], existing?.title || "")
+        return {
+          items,
+          total: items.length,
+          hasMore: false,
+          nextCursor: null,
+          driveCounts: {
+            all: 1,
+            quark: directShare.provider === "quark" ? 1 : 0,
+            "115": directShare.provider === "115" ? 1 : 0,
+            guangya: directShare.provider === "guangya" ? 1 : 0,
+          },
+          accounts,
+          activeJobs,
+        }
+      }
+
+      const effectiveKeyword = resolveExternalSearchKeyword(rawKeyword)
+      const settingsRev = Number(host?.context?.settingsRevision || 1)
+      const searchCacheKey = `cloud:search:v5:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`
+      let baseResult = readCacheJson(searchCacheKey)
+      if (!baseResult || !Array.isArray(baseResult.items)) {
+        const fresh = await searchCloudResources({
+          keyword: effectiveKeyword,
+          pansouUrl: settings.pansouUrl,
+          enableMelost: settings.enableMelost,
+          enableTelegram: settings.enableTelegram,
+          telegramChannels: settings.telegramChannelList,
+          driveFilter: "all",
+          sort: "default",
+          page,
+          cursor,
+          isDeadLink: isShareDeadLink,
+        })
+        let freshItems = Array.isArray(fresh.items) ? fresh.items : []
+        if (page === 1 && freshItems.length > 0) {
+          freshItems = await verifySearchHits(freshItems, {
+            getCache: readCacheJson,
+            putCache: writeCacheJson,
+            onDeadLink: markShareDeadLink,
+            accounts: {
+              quark: getProviderAccount("quark"),
+              guangya: getProviderAccount("guangya"),
+            },
+            maxVerify: 8,
+            timeoutMs: 2200,
+          })
+        }
+        baseResult = {
+          items: freshItems,
+          hasMore: Boolean(fresh.hasMore),
+          nextCursor: fresh.nextCursor || null,
+          tgCooldownSkipped: Boolean(fresh.tgCooldownSkipped),
+        }
+        writeCacheJson(searchCacheKey, baseResult, SEARCH_CACHE_TTL_SEC)
+      }
+
+      const aliveItems = baseResult.items.filter(
+        (it) => it && it.shareKey && !isShareDeadLink(it.driveType, it.shareId)
+      )
+      const driveCounts = { all: aliveItems.length, quark: 0, "115": 0, guangya: 0 }
+      for (const hit of aliveItems) {
+        if (hit.driveType && Object.prototype.hasOwnProperty.call(driveCounts, hit.driveType)) {
+          driveCounts[hit.driveType] += 1
+        }
+      }
+
+      let filtered =
+        driveFilter && driveFilter !== "all"
+          ? aliveItems.filter((it) => it.driveType === driveFilter)
+          : aliveItems
+
+      if (transferredByShareKey.size > 0) {
+        filtered = filtered.map((it) => {
+          const matched = transferredByShareKey.get(it.shareKey)
+          if (!matched) return it
+          return {
+            ...it,
+            transferred: true,
+            transferredId: matched.id,
+            mediaId: matched.mediaId || 0,
+            mediaItemType: matched.mediaItemType || "",
+          }
+        })
+      }
+
+      const sorted = sortCloudSearchResults(filtered, sort, effectiveKeyword).slice(0, 120)
+      const enrichedItems = enrichItemsFromPosterCacheOnly(sorted, effectiveKeyword)
+      return {
+        items: enrichedItems,
+        hasMore: Boolean(baseResult.hasMore),
+        nextCursor: baseResult.nextCursor || null,
+        tgCooldownSkipped: Boolean(baseResult.tgCooldownSkipped),
+        driveCounts,
+        accounts,
+        activeJobs,
+        ...(effectiveKeyword !== rawKeyword ? { resolvedKeyword: effectiveKeyword } : {}),
+      }
+    },
+
+    async resolvePosters(payload) {
+      const rawItems = Array.isArray(payload?.items) ? payload.items.slice(0, MAX_POSTER_LOOKUPS_PER_SEARCH) : []
+      const fallbackKeyword = String(payload?.keyword || "").trim()
+      if (rawItems.length === 0) return { posters: {} }
+      const enriched = enrichItemsWithPosters(rawItems, fallbackKeyword)
+      const posters = {}
+      for (const item of enriched) {
+        const key = String(item?.shareKey || "").trim()
+        if (!key) continue
+        if (item.poster || item.displayTitle || item.year) {
+          posters[key] = {
+            poster: String(item.poster || ""),
+            displayTitle: String(item.displayTitle || ""),
+            year: Number(item.year || 0) || 0,
+          }
+        }
+      }
+      return { posters }
+    },
+
+    async startTransfer(payload) {
+      const link = String(payload?.link || "").trim()
+      const password = String(payload?.password || "").trim()
+      const customTitle = String(payload?.title || "").trim()
+      const parsed = parseShareLink(link, password)
+      if (!parsed) throw new Error("无法识别的网盘分享链接（目前支持夸克、115、光鸭）")
+
+      const account = getProviderAccount(parsed.provider)
+      if (!account || (!account.cookie && !account.accessToken && !account.refreshToken)) {
+        const err = new Error(`请先登录 ${providerLabel(parsed.provider)}`)
+        err.code = "AUTH_REQUIRED"
+        throw err
+      }
+      return host.jobs.start({
+        jobId: "transfer",
+        dedupeKey: `${parsed.provider}:${parsed.shareId}`,
+        input: {
+          mode: "share",
+          provider: parsed.provider,
+          shareId: parsed.shareId,
+          password: parsed.password,
+          rawUrl: parsed.rawUrl,
+          title: customTitle,
+        },
+      })
+    },
+
+    async getTransferJob(payload) {
+      const runId = String(payload?.runId || "").trim()
+      const jobs = host.jobs.list({ jobId: "transfer", limit: 30 }) || []
+      const job = runId ? jobs.find((j) => j.id === runId) || null : null
+      if (job && job.status === "done" && job.result && !job.result.mediaId) {
+        const settings = normalizeSettings(host.settings.all())
+        const hydrated = hydrateItemsWithHostMedia([job.result], settings.strmBaseDir)[0]
+        if (hydrated?.mediaId) {
+          return { job: { ...job, result: { ...job.result, mediaId: hydrated.mediaId } } }
+        }
+      }
+      return { job }
+    },
+
+    async cancelTransfer(payload) {
+      const runId = String(payload?.runId || "").trim()
+      if (!runId) throw new Error("缺少 runId")
+      return { status: host.jobs.cancel(runId) }
+    },
+  },
+  jobs: {
+    transfer: {
+      maxConcurrent: 2,
+      maxDurationSec: 3600,
+      async run({ jobRunId, input, resume }) {
+        const checkCancelled = () => {
+          if (host.context?.isCancelled?.()) throw new Error("任务已取消")
+        }
+        let currentCheckpoint = resume && typeof resume === "object" ? { ...resume } : { stage: "init" }
+        const report = (progress, message, checkpointPatch = null) => {
+          if (checkpointPatch && typeof checkpointPatch === "object") {
+            currentCheckpoint = { ...currentCheckpoint, ...checkpointPatch }
+          }
+          host.jobs.reportProgress(jobRunId, { progress, message, checkpoint: currentCheckpoint })
+        }
+
+        const settings = normalizeSettings(host.settings.all())
+        const account = getProviderAccount(input.provider)
+        if (!account) throw new Error(`账号未登录: ${providerLabel(input.provider)}`)
+        checkCancelled()
+
+        let targetDirId = String(resume?.targetDirId || "")
+        let shareTitle = String(input.title || resume?.shareTitle || "")
+        let preloadedVideos = []
+
+        if (!targetDirId) {
+          report(10, `正在转存到${providerLabel(input.provider)}...`, {
+            stage: "transferring",
+            provider: input.provider,
+            shareId: input.shareId,
+          })
+          let transferRes
+          try {
+            if (input.provider === "quark") {
+              transferRes = await transferQuarkShare(account, {
+                shareId: input.shareId,
+                password: input.password,
+                rootDirName: settings.transferRootDir,
+                title: input.title,
+              })
+              targetDirId = String(transferRes.targetDirFid || "")
+              if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
+                patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName })
+              }
+            } else if (input.provider === "115") {
+              transferRes = await transferPan115Share(account, {
+                shareId: input.shareId,
+                password: input.password,
+                rootDirName: settings.transferRootDir,
+                title: input.title,
+              })
+              targetDirId = String(transferRes.targetDirId || "")
+              if (transferRes.rootCid && (account.transferRootCid !== transferRes.rootCid || account.transferRootName !== transferRes.rootDirName)) {
+                patchAccount("115", { transferRootCid: transferRes.rootCid, transferRootName: transferRes.rootDirName })
+              }
+            } else if (input.provider === "guangya") {
+              const prevToken = account.accessToken
+              transferRes = await transferGuangyaShare(account, {
+                shareId: input.shareId,
+                password: input.password,
+                rootDirName: settings.transferRootDir,
+                title: input.title,
+              })
+              targetDirId = String(transferRes.targetDirId || "")
+              const patch = {}
+              if (account.accessToken !== prevToken) {
+                patch.accessToken = account.accessToken
+                patch.refreshToken = account.refreshToken
+                patch.updatedAt = account.updatedAt || Date.now()
+              }
+              if (transferRes.rootId && (account.transferRootId !== transferRes.rootId || account.transferRootName !== transferRes.rootDirName)) {
+                patch.transferRootId = transferRes.rootId
+                patch.transferRootName = transferRes.rootDirName
+              }
+              if (Object.keys(patch).length > 0) patchAccount("guangya", patch)
+            } else {
+              throw new Error("该网盘暂未启用转存协议")
+            }
+          } catch (err) {
+            const msg = String(err?.message || err)
+            if (shouldMarkDeadLinkOnError(msg)) markShareDeadLink(input.provider, input.shareId, msg)
+            throw err
+          }
+          shareTitle = input.title || transferRes.shareTitle || ""
+          preloadedVideos = Array.isArray(transferRes.existingVideos) ? transferRes.existingVideos : []
+        }
+
+        checkCancelled()
+        report(35, "网盘转存完成，正在扫描视频文件...", { stage: "transferred", targetDirId, shareTitle })
+
+        let videos = preloadedVideos
+        if (videos.length === 0) {
+          host.sleep(input.provider === "115" ? 600 : 300)
+          if (input.provider === "quark") {
+            videos = await listQuarkVideosRecursive(account, targetDirId)
+          } else if (input.provider === "115") {
+            let allFiles = []
+            for (let attempt = 0; attempt <= 3; attempt++) {
+              checkCancelled()
+              allFiles = await listPan115FilesRecursive(account, targetDirId)
+              videos = filterVideoFiles(allFiles)
+              if (videos.length > 0) break
+              if (attempt < 3) {
+                report(45 + attempt * 5, "正在等待 115 目录同步...")
+                host.sleep(900 + attempt * 500)
+              }
+            }
+            if (videos.length === 0) throw new Error(classifyPan115NonVideoError(allFiles))
+          } else if (input.provider === "guangya") {
+            videos = await listGuangyaVideosRecursive(account, targetDirId)
+          }
+        }
+        if (videos.length === 0) throw new Error("转存目录中未找到可播放的视频文件")
+
+        checkCancelled()
+        report(65, `找到 ${videos.length} 个视频，正在匹配 TMDB 并生成 .strm...`, { stage: "writing_strm", videoCount: videos.length })
+
+        const usedPaths = new Set()
+        let writtenCount = 0
+        const writeOutcome = writeClassifiedVideosGroup(input.provider, settings, shareTitle, videos, checkCancelled, usedPaths, () => {
+          writtenCount += 1
+          if (writtenCount % 10 === 0) {
+            const pct = Math.min(92, 65 + Math.round((writtenCount / Math.max(1, videos.length)) * 27))
+            report(pct, `已写入 ${writtenCount}/${videos.length} 个 .strm...`, { writtenCount })
+          }
+        })
+
+        let libraryId = 0
+        try {
+          libraryId = Number(ensureAndScanCloudLibrary(settings)?.id || 0)
+        } catch (err) {
+          host.log.warn("ensureAndScan failed", { error: String(err?.message || err) })
+        }
+
+        const record = {
+          id: jobRunId,
+          mode: "share",
+          provider: input.provider,
+          providerLabel: providerLabel(input.provider),
+          shareId: input.shareId,
+          title: writeOutcome.title || shareTitle,
+          year: writeOutcome.year,
+          tmdbId: writeOutcome.tmdbId,
+          mediaType: writeOutcome.mediaType,
+          libraryId,
+          fileCount: writeOutcome.writtenFiles.length,
+          files: writeOutcome.writtenFiles,
+          createdAt: Date.now(),
+        }
+        saveTransferredRecord(record)
+        report(100, `完成：已生成 ${writeOutcome.writtenFiles.length} 个 .strm 并触发媒体库扫描`, {
+          stage: "done",
+          fileCount: writeOutcome.writtenFiles.length,
+        })
+        return record
+      },
+    },
+  },
+
+  serve: {
+    async stream(req) {
+      const provider = String(req.query?.provider || "").trim()
+      const fid = String(req.query?.fid || "").trim()
+      if (!provider || !fid) return { kind: "body", status: 400, contentType: "text/plain", body: "missing provider or fid" }
+
+      const account = getProviderAccount(provider)
+      if (!account) return { kind: "body", status: 401, contentType: "text/plain", body: "cloud account not logged in" }
+
+      const clientUA = req.headers?.["user-agent"] || req.headers?.["User-Agent"] || ""
+      let streamInfo
+      if (provider === "quark") streamInfo = await getQuarkDownloadUrl(account, fid)
+      else if (provider === "115") streamInfo = await getPan115DownloadUrl(account, fid, clientUA)
+      else if (provider === "guangya") streamInfo = await getGuangyaDownloadUrl(account, fid)
+      else return { kind: "body", status: 400, contentType: "text/plain", body: "unsupported provider" }
+
+      if (streamInfo.updatedCookie && streamInfo.updatedCookie !== account.cookie) {
+        patchAccount(provider, { cookie: streamInfo.updatedCookie, updatedAt: Date.now() })
+      } else if (streamInfo.updatedAccount) {
+        patchAccount(provider, {
+          accessToken: streamInfo.updatedAccount.accessToken,
+          refreshToken: streamInfo.updatedAccount.refreshToken,
+          updatedAt: streamInfo.updatedAccount.updatedAt || Date.now(),
+        })
+      }
+
+      const settings = normalizeSettings(host.settings.all())
+      if (provider === "quark" || settings.preferProxyStream) {
+        return { kind: "proxyStream", url: streamInfo.url, headers: streamInfo.headers, cacheTtlSec: 120 }
+      }
+      return { kind: "redirect", url: streamInfo.url }
+    },
+  },
+}

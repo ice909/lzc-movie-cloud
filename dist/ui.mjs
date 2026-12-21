@@ -1,0 +1,987 @@
+// src/ui.mjs
+import { defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+var DRIVE_LIST = [
+  { key: "quark", label: "夸克网盘", short: "夸克", credentialLabel: "Cookie" },
+  { key: "115", label: "115网盘", short: "115", credentialLabel: "Cookie" },
+  { key: "guangya", label: "光鸭云盘", short: "光鸭", credentialLabel: "Access Token" }
+];
+function driveShortLabel(driveType) {
+  const hit = DRIVE_LIST.find((d) => d.key === driveType);
+  return hit ? hit.short : String(driveType || "网盘");
+}
+function shareKeyOf(item) {
+  if (item?.shareKey) return String(item.shareKey);
+  const drive = String(item?.driveType || "").trim();
+  const shareId = String(item?.shareId || item?.link || item?.url || item?.id || "").trim();
+  return `${drive}:${shareId}`;
+}
+function jobProgressValue(job) {
+  const raw = Number(job?.progress);
+  if (Number.isFinite(raw) && raw > 0) {
+    return Math.max(5, Math.min(99, Math.round(raw)));
+  }
+  if (job?.status === "queued") return 10;
+  return 15;
+}
+function summarizeStage(job) {
+  if (!job) return "准备中…";
+  if (typeof job.progress === "number" && Number.isFinite(job.progress) && job.progress > 0 && job.progress < 100) {
+    return `准备中 ${Math.round(job.progress)}%`;
+  }
+  if (job.status === "queued") return "准备中…";
+  return "准备中 15%";
+}
+var DEAD_LINK_ERROR_RE = /失效|不存在|已取消|已删除|违规|过期|空分享|无视频|未找到视频|404/i;
+function isDeadLinkErrorMessage(msg) {
+  const s = String(msg || "");
+  if (!s) return false;
+  if (/提取码|密码|登录|cookie|token|401|403|429|限流|频繁|超时/i.test(s)) return false;
+  return DEAD_LINK_ERROR_RE.test(s);
+}
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let idx = 0;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx += 1;
+  }
+  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)}${units[idx]}`;
+}
+function formatShortDate(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = s.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  const ts = Number(s);
+  if (Number.isFinite(ts) && ts > 1e9) {
+    const d = new Date(ts < 1e11 ? ts * 1e3 : ts);
+    if (!Number.isNaN(d.getTime())) {
+      const pad = (v) => String(v).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    }
+  }
+  return "";
+}
+function register(ctx) {
+  const UI = ctx.ui.components;
+  const accountsState = reactive({
+    quark: { loggedIn: false, nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
+    "115": { loggedIn: false, nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
+    guangya: { loggedIn: false, nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 }
+  });
+  const cardStates = reactive({});
+  const resolvedPosters = reactive({});
+  const posterRequestedKeys = /* @__PURE__ */ new Set();
+  const activePollers = /* @__PURE__ */ new Map();
+  const searchCursorByKey = /* @__PURE__ */ new Map();
+  let disposed = false;
+  let accountDialogOpen = false;
+  let activeAccountDialog = null;
+  function queuePosterEnrichment(items, keyword) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const batch = [];
+    for (const item of items) {
+      if (batch.length >= 12) break;
+      const key = shareKeyOf(item);
+      if (!key || item.poster || resolvedPosters[key]?.poster || posterRequestedKeys.has(key)) continue;
+      posterRequestedKeys.add(key);
+      batch.push({
+        shareKey: key,
+        title: String(item.title || item.displayTitle || ""),
+        year: Number(item.year || 0) || 0
+      });
+    }
+    if (batch.length === 0) return;
+    ctx.plugin.invoke("resolvePosters", { keyword: String(keyword || ""), items: batch }).then((res) => {
+      if (disposed) return;
+      const posters = res?.posters;
+      if (!posters || typeof posters !== "object") return;
+      for (const [key, meta] of Object.entries(posters)) {
+        if (meta && (meta.poster || meta.displayTitle || meta.year)) {
+          resolvedPosters[key] = {
+            poster: String(meta.poster || ""),
+            displayTitle: String(meta.displayTitle || ""),
+            year: Number(meta.year || 0) || 0
+          };
+        }
+      }
+    }).catch(() => {
+    });
+  }
+  function syncAccounts(list) {
+    if (!Array.isArray(list)) return;
+    for (const acc of list) {
+      const key = String(acc?.provider || "");
+      if (key && Object.prototype.hasOwnProperty.call(accountsState, key)) {
+        accountsState[key] = {
+          loggedIn: Boolean(acc.loggedIn),
+          nickname: String(acc.nickname || ""),
+          detail: String(acc.detail || ""),
+          usedBytes: Number(acc.usedBytes || 0),
+          totalBytes: Number(acc.totalBytes || 0),
+          freeBytes: Number(acc.freeBytes || 0),
+          usagePercent: Number(acc.usagePercent || 0),
+          lowSpace: Boolean(acc.lowSpace),
+          updatedAt: Number(acc.updatedAt || 0)
+        };
+      }
+    }
+  }
+  function parseAccountMeta(detail) {
+    const raw = String(detail || "").trim();
+    if (!raw) return { vipBadge: "", extraText: "" };
+    const parts = raw.split(/[·|｜/／]+/).map((s) => s.trim()).filter(Boolean);
+    const vipIdx = parts.findIndex((p) => /(?:svip|vip|会员|超级会员|年费)/i.test(p));
+    if (vipIdx >= 0) {
+      const vipBadge = parts[vipIdx];
+      const rest = parts.filter((_, idx) => idx !== vipIdx).join(" · ");
+      return { vipBadge, extraText: rest };
+    }
+    return { vipBadge: "", extraText: raw };
+  }
+  function formatUpdatedTime(ts) {
+    const n = Number(ts || 0);
+    if (!n) return "刚刚";
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (v) => String(v).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  function loggedInCount() {
+    return DRIVE_LIST.filter((d) => accountsState[d.key]?.loggedIn).length;
+  }
+  function hasLowSpaceDrive() {
+    return DRIVE_LIST.some((d) => accountsState[d.key]?.loggedIn && accountsState[d.key]?.lowSpace);
+  }
+  function accountToolbarAction() {
+    const count = loggedInCount();
+    if (count > 0) {
+      if (hasLowSpaceDrive()) {
+        return {
+          label: `账号 ${count}/${DRIVE_LIST.length} · 空间不足`,
+          tone: "primary",
+          dot: "primary",
+          onClick: () => openAccountDialog()
+        };
+      }
+      return {
+        label: `账号 ${count}/${DRIVE_LIST.length}`,
+        dot: "success",
+        onClick: () => openAccountDialog()
+      };
+    }
+    return {
+      label: "登录网盘",
+      tone: "primary",
+      onClick: () => openAccountDialog()
+    };
+  }
+  function stopPoller(key) {
+    const timer = activePollers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      activePollers.delete(key);
+    }
+  }
+  function syncActiveJobs(jobs) {
+    if (!Array.isArray(jobs)) return;
+    for (const job of jobs) {
+      if (!job || job.status !== "queued" && job.status !== "running") continue;
+      const provider = String(job.input?.provider || "");
+      const shareId = String(job.input?.shareId || "");
+      if (!provider || !shareId) continue;
+      const key = `${provider}:${shareId}`;
+      cardStates[key] = {
+        status: "loading",
+        text: summarizeStage(job),
+        progress: jobProgressValue(job),
+        runId: job.id
+      };
+      if (!activePollers.has(key)) {
+        pollTransferJob(key, job.id, String(job.input?.title || ""));
+      }
+    }
+  }
+  async function openOrPlayImportedMedia(mediaId, fallbackTitle = "") {
+    const id = Number(mediaId || 0);
+    if (id <= 0) {
+      ctx.ui.toast.info("该资源已入库，可在影视媒体库中查看");
+      return;
+    }
+    try {
+      if (typeof ctx.media?.getMedia === "function" && typeof ctx.player?.playMedia === "function") {
+        const media = await ctx.media.getMedia(id);
+        if (media && (media.itemType === "Movie" || media.itemType === "Video")) {
+          await ctx.player.playMedia(media);
+          return;
+        }
+      }
+    } catch {
+    }
+    if (typeof ctx.navigation?.openMediaDetail === "function") {
+      await ctx.navigation.openMediaDetail(id);
+      return;
+    }
+    ctx.ui.toast.info(`「${fallbackTitle || "资源"}」已入库`);
+  }
+  function pollTransferJob(key, runId, fallbackTitle, opts = {}) {
+    stopPoller(key);
+    const { autoPlay = false, fallbacks = [], groupKey = "" } = opts;
+    const setGroupState = (nextState) => {
+      if (nextState) {
+        cardStates[key] = nextState;
+        if (groupKey && groupKey !== key) cardStates[groupKey] = nextState;
+      } else {
+        delete cardStates[key];
+        if (groupKey && groupKey !== key) delete cardStates[groupKey];
+      }
+    };
+    const tick = async () => {
+      try {
+        const res = await ctx.plugin.invoke("getTransferJob", { runId });
+        const job = res?.job;
+        if (!job) {
+          setGroupState(null);
+          activePollers.delete(key);
+          return;
+        }
+        if (job.status === "done") {
+          const mediaId = Number(job.result?.mediaId || 0);
+          const doneTitle = job.result?.title || fallbackTitle || "资源";
+          setGroupState({
+            status: "done",
+            text: "立即播放",
+            progress: 100,
+            mediaId
+          });
+          activePollers.delete(key);
+          if (autoPlay && !disposed && mediaId > 0) {
+            ctx.ui.toast.success(`「${doneTitle}」已就绪，即将打开播放`);
+            void openOrPlayImportedMedia(mediaId, doneTitle);
+          } else if (mediaId > 0) {
+            ctx.ui.toast.success(`「${doneTitle}」已就绪，可立即播放`);
+          } else {
+            ctx.ui.toast.info(`「${doneTitle}」片源已准备完成，正在完成媒体索引，请稍后再试`);
+          }
+          return;
+        }
+        if (job.status === "failed" || job.status === "cancelled") {
+          setGroupState(null);
+          activePollers.delete(key);
+          const errMsg = String(job.error || "入库失败");
+          if (job.status === "failed" && Array.isArray(fallbacks) && fallbacks.length > 0 && isDeadLinkErrorMessage(errMsg)) {
+            const [nextItem, ...restFallbacks] = fallbacks;
+            ctx.ui.toast.info(`当前片源不可用，自动切换至${driveShortLabel(nextItem.driveType)}备用源...`);
+            void startItemImport(nextItem, { fallbacks: restFallbacks, groupKey: groupKey || key });
+            return;
+          }
+          ctx.ui.toast.error(errMsg);
+          return;
+        }
+        setGroupState({
+          status: "loading",
+          text: summarizeStage(job),
+          progress: jobProgressValue(job),
+          runId
+        });
+        activePollers.set(key, setTimeout(tick, 1200));
+      } catch {
+        activePollers.set(key, setTimeout(tick, 2e3));
+      }
+    };
+    activePollers.set(key, setTimeout(tick, 900));
+  }
+  async function startItemImport(item, opts = {}) {
+    const key = shareKeyOf(item);
+    const groupKey = opts.groupKey || key;
+    const fallbacks = Array.isArray(opts.fallbacks) ? opts.fallbacks : Array.isArray(item?.fallbacks) ? item.fallbacks : [];
+    const driveType = String(item?.driveType || "");
+    const existingState = cardStates[key] || (groupKey !== key ? cardStates[groupKey] : null);
+    const displayTitle = String(
+      resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || "该资源"
+    );
+    if (existingState?.status === "loading") return;
+    const doneMediaId = Number(
+      existingState?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0
+    );
+    if (doneMediaId > 0 && (existingState?.status === "done" || item?.transferred)) {
+      await openOrPlayImportedMedia(doneMediaId, displayTitle);
+      return;
+    }
+    if (driveType && !accountsState[driveType]?.loggedIn) {
+      openAccountDialog({
+        initialProvider: driveType,
+        reason: `请先登录${driveShortLabel(driveType)}网盘，登录后将自动播放《${displayTitle}》`,
+        onLoggedIn: () => {
+          void startItemImport(item, { fallbacks, groupKey });
+        }
+      });
+      return;
+    }
+    const loadingState = { status: "loading", text: "准备中…", progress: 15 };
+    cardStates[key] = loadingState;
+    if (groupKey !== key) cardStates[groupKey] = loadingState;
+    try {
+      const started = await ctx.plugin.invoke("startTransfer", {
+        link: item.link || item.url || "",
+        password: item.password || "",
+        title: displayTitle
+      });
+      const job = started?.job || started;
+      const runId = String(job?.id || "");
+      if (!runId) {
+        delete cardStates[key];
+        if (groupKey !== key) delete cardStates[groupKey];
+        ctx.ui.toast.error("未能启动播放准备任务");
+        return;
+      }
+      const nextState = {
+        status: "loading",
+        text: summarizeStage(job),
+        progress: jobProgressValue(job),
+        runId
+      };
+      cardStates[key] = nextState;
+      if (groupKey !== key) cardStates[groupKey] = nextState;
+      pollTransferJob(key, runId, displayTitle, {
+        autoPlay: true,
+        fallbacks,
+        groupKey
+      });
+    } catch (err) {
+      delete cardStates[key];
+      if (groupKey !== key) delete cardStates[groupKey];
+      const msg = String(err?.message || "入库失败");
+      if (msg.includes("请先登录") && driveType) {
+        accountsState[driveType] = {
+          loggedIn: false,
+          nickname: "",
+          detail: "",
+          usedBytes: 0,
+          totalBytes: 0,
+          freeBytes: 0,
+          usagePercent: 0,
+          lowSpace: false,
+          updatedAt: 0
+        };
+        openAccountDialog({
+          initialProvider: driveType,
+          reason: `请先登录${driveShortLabel(driveType)}网盘，登录后将自动播放《${displayTitle}》`,
+          onLoggedIn: () => {
+            void startItemImport(item, { fallbacks, groupKey });
+          }
+        });
+        return;
+      }
+      if (fallbacks.length > 0 && isDeadLinkErrorMessage(msg)) {
+        const [nextItem, ...restFallbacks] = fallbacks;
+        ctx.ui.toast.info(`当前片源不可用，自动切换至${driveShortLabel(nextItem.driveType)}备用源...`);
+        void startItemImport(nextItem, { fallbacks: restFallbacks, groupKey });
+        return;
+      }
+      ctx.ui.toast.error(msg);
+    }
+  }
+  function openAccountDialog(options = {}) {
+    if (accountDialogOpen) return;
+    accountDialogOpen = true;
+    const initialProvider = DRIVE_LIST.some((d) => d.key === options.initialProvider) ? options.initialProvider : "quark";
+    let dialogHandle = null;
+    const closeDialog = () => {
+      dialogHandle?.close?.();
+    };
+    const DialogContent = defineComponent({
+      name: "CloudAccountDialog",
+      setup() {
+        const activeTab = ref(initialProvider);
+        const qrLoading = ref(false);
+        const qrData = ref(null);
+        const qrStatus = ref("");
+        const showManual = ref(false);
+        const manualCredential = ref("");
+        const manualSubmitting = ref(false);
+        const actionBusy = ref(false);
+        let pollTimer = null;
+        function clearQrPoll() {
+          if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
+        }
+        async function loadQr(provider) {
+          clearQrPoll();
+          qrData.value = null;
+          qrStatus.value = "";
+          if (accountsState[provider]?.loggedIn) return;
+          qrLoading.value = true;
+          try {
+            const res = await ctx.plugin.invoke("startQRLogin", { provider });
+            if (activeTab.value !== provider) return;
+            qrData.value = res;
+            qrStatus.value = res.message || `请使用${driveShortLabel(provider)} App 扫码登录`;
+            scheduleQrPoll(res.sessionId, provider);
+          } catch (err) {
+            qrStatus.value = String(err?.message || "获取二维码失败");
+          } finally {
+            qrLoading.value = false;
+          }
+        }
+        function scheduleQrPoll(sessionId, provider) {
+          clearQrPoll();
+          pollTimer = setTimeout(async () => {
+            if (activeTab.value !== provider || !sessionId) return;
+            try {
+              const res = await ctx.plugin.invoke("pollQRLogin", { sessionId });
+              if (activeTab.value !== provider) return;
+              if (res?.status === "confirmed") {
+                if (res.accounts) syncAccounts(res.accounts);
+                else accountsState[provider] = { loggedIn: true, nickname: res.account?.nickname || "" };
+                qrData.value = null;
+                qrStatus.value = "";
+                ctx.ui.toast.success(`${driveShortLabel(provider)}网盘登录成功`);
+                if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
+                  closeDialog();
+                  options.onLoggedIn();
+                }
+                return;
+              }
+              if (res?.status === "expired" || res?.status === "cancelled" || res?.status === "error") {
+                qrStatus.value = res.message || "二维码已失效，请点击刷新";
+                return;
+              }
+              if (res?.message) qrStatus.value = res.message;
+              scheduleQrPoll(sessionId, provider);
+            } catch {
+              scheduleQrPoll(sessionId, provider);
+            }
+          }, 2e3);
+        }
+        async function handleManualImport() {
+          const provider = activeTab.value;
+          const val = manualCredential.value.trim();
+          if (!val || manualSubmitting.value) return;
+          manualSubmitting.value = true;
+          try {
+            const res = await ctx.plugin.invoke("importCookie", { provider, cookie: val, token: val });
+            if (res?.accounts) syncAccounts(res.accounts);
+            else accountsState[provider] = { loggedIn: true, nickname: res?.nickname || "" };
+            manualCredential.value = "";
+            showManual.value = false;
+            clearQrPoll();
+            ctx.ui.toast.success(`${driveShortLabel(provider)}网盘登录成功`);
+            if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
+              closeDialog();
+              options.onLoggedIn();
+            }
+          } catch (err) {
+            ctx.ui.toast.error(String(err?.message || "导入凭证失败"));
+          } finally {
+            manualSubmitting.value = false;
+          }
+        }
+        async function handleLogout(provider) {
+          if (actionBusy.value) return;
+          actionBusy.value = true;
+          try {
+            const res = await ctx.plugin.invoke("logoutAccount", { provider });
+            syncAccounts(res?.accounts);
+            ctx.ui.toast.success(`已退出${driveShortLabel(provider)}网盘`);
+            void loadQr(provider);
+          } catch (err) {
+            ctx.ui.toast.error(String(err?.message || "退出失败"));
+          } finally {
+            actionBusy.value = false;
+          }
+        }
+        async function handleRefreshAccounts() {
+          if (actionBusy.value) return;
+          actionBusy.value = true;
+          try {
+            const res = await ctx.plugin.invoke("refreshAccounts", {});
+            syncAccounts(res?.accounts);
+            ctx.ui.toast.success("账号与会员状态已刷新");
+          } catch (err) {
+            ctx.ui.toast.error(String(err?.message || "刷新失败"));
+          } finally {
+            actionBusy.value = false;
+          }
+        }
+        watch(activeTab, (provider) => {
+          showManual.value = false;
+          manualCredential.value = "";
+          void loadQr(provider);
+        });
+        onMounted(async () => {
+          try {
+            const res = await ctx.plugin.invoke("getAccounts", {});
+            syncAccounts(res?.accounts);
+          } catch {
+          }
+          void loadQr(activeTab.value);
+        });
+        onBeforeUnmount(() => {
+          clearQrPoll();
+          accountDialogOpen = false;
+          activeAccountDialog = null;
+        });
+        return () => {
+          const provider = activeTab.value;
+          const drive = DRIVE_LIST.find((d) => d.key === provider) || DRIVE_LIST[0];
+          const acc = accountsState[provider] || { loggedIn: false, nickname: "", detail: "", updatedAt: 0 };
+          const { vipBadge, extraText } = parseAccountMeta(acc.detail);
+          const tabItems = DRIVE_LIST.map((d) => ({
+            key: d.key,
+            label: accountsState[d.key]?.loggedIn ? `${d.label} ●` : d.label
+          }));
+          const bodyNode = acc.loggedIn ? h("div", { class: "cloud-acc-panel cloud-acc-connected" }, [
+            h("div", { class: "cloud-acc-card" }, [
+              h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, drive.short.slice(0, 2)),
+              h("div", { class: "cloud-acc-identity" }, [
+                h("div", { class: "cloud-acc-title-row" }, [
+                  h("span", { class: "cloud-acc-name" }, acc.nickname || `${drive.label}账号`),
+                  vipBadge ? h("span", { class: "cloud-acc-vip" }, vipBadge) : null
+                ]),
+                h(
+                  "div",
+                  { class: "cloud-acc-sub" },
+                  extraText || `${drive.label} · 授权有效`
+                )
+              ]),
+              h("span", { class: "cloud-acc-online" }, "已登录")
+            ]),
+            h("div", { class: "cloud-acc-meta-list" }, [
+              h("div", { class: "cloud-acc-meta-row" }, [
+                h("span", { class: "cloud-acc-meta-label" }, "所属渠道"),
+                h("span", { class: "cloud-acc-meta-val" }, drive.label)
+              ]),
+              h("div", { class: "cloud-acc-meta-row" }, [
+                h("span", { class: "cloud-acc-meta-label" }, "会员 / 详情"),
+                h("span", { class: "cloud-acc-meta-val" }, acc.detail || "普通账号")
+              ]),
+              h("div", { class: "cloud-acc-meta-row" }, [
+                h("span", { class: "cloud-acc-meta-label" }, "最近同步"),
+                h("span", { class: "cloud-acc-meta-val" }, formatUpdatedTime(acc.updatedAt))
+              ]),
+              acc.totalBytes > 0 ? h("div", { class: "cloud-acc-quota-row" }, [
+                h("div", { class: "cloud-acc-meta-row" }, [
+                  h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? "空间告警" : "空间容量"),
+                  h(
+                    "span",
+                    { class: acc.lowSpace ? "cloud-acc-meta-val cloud-acc-low-space" : "cloud-acc-meta-val" },
+                    `${formatBytes(acc.usedBytes)} / ${formatBytes(acc.totalBytes)}（剩余 ${formatBytes(acc.freeBytes)}）`
+                  )
+                ]),
+                h(UI.Progress, {
+                  percent: acc.usagePercent,
+                  status: acc.lowSpace ? "danger" : "normal",
+                  showText: false
+                })
+              ]) : null
+            ]),
+            h("div", { class: "cloud-acc-footer" }, [
+              h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: "default",
+                  loading: actionBusy.value,
+                  onClick: handleRefreshAccounts
+                },
+                () => "刷新状态"
+              ),
+              h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: "danger",
+                  loading: actionBusy.value,
+                  onClick: () => handleLogout(provider)
+                },
+                () => "退出登录"
+              )
+            ])
+          ]) : showManual.value ? h("div", { class: "cloud-acc-panel cloud-manual-panel" }, [
+            h("div", { class: "cloud-manual-head" }, [
+              h("div", { class: "cloud-manual-title" }, `手动导入 ${drive.label} ${drive.credentialLabel}`),
+              h(
+                "div",
+                { class: "cloud-manual-desc" },
+                "若扫码受限，可从网页端复制有效凭证粘贴到下方，提交后自动校验并保存。"
+              )
+            ]),
+            h("div", { class: "cloud-manual-input" }, [
+              h(UI.Textarea, {
+                modelValue: manualCredential.value,
+                rows: 5,
+                placeholder: `粘贴 ${drive.label} ${drive.credentialLabel}...`,
+                "onUpdate:modelValue": (v) => {
+                  manualCredential.value = String(v);
+                }
+              })
+            ]),
+            h("div", { class: "cloud-acc-footer" }, [
+              h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: "default",
+                  onClick: () => {
+                    showManual.value = false;
+                    if (!qrData.value) void loadQr(provider);
+                  }
+                },
+                () => "返回扫码"
+              ),
+              h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: "primary",
+                  loading: manualSubmitting.value,
+                  disabled: !manualCredential.value.trim(),
+                  onClick: handleManualImport
+                },
+                () => "验证并登录"
+              )
+            ])
+          ]) : h("div", { class: "cloud-acc-panel cloud-qr-panel" }, [
+            h("div", { class: "cloud-qr-center" }, [
+              h("div", { class: "cloud-qr-box" }, [
+                qrLoading.value ? h(UI.Loading, { size: "medium" }) : qrData.value?.qrImageDataUri ? h("img", {
+                  src: qrData.value.qrImageDataUri,
+                  alt: `${drive.label}登录二维码`,
+                  class: "cloud-qr-img"
+                }) : h("span", { class: "cloud-qr-empty" }, "二维码加载失败")
+              ]),
+              h("div", { class: "cloud-qr-status" }, qrStatus.value || `请使用 ${drive.label} App 扫码登录`)
+            ]),
+            h("div", { class: "cloud-acc-footer" }, [
+              h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: "default",
+                  loading: qrLoading.value,
+                  onClick: () => loadQr(provider)
+                },
+                () => "刷新二维码"
+              ),
+              h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: "text",
+                  onClick: () => {
+                    showManual.value = true;
+                  }
+                },
+                () => `改用 ${drive.credentialLabel} 登录`
+              )
+            ])
+          ]);
+          return h("div", { class: "cloud-account-dialog" }, [
+            options.reason ? h("div", { class: "cloud-account-tip" }, options.reason) : null,
+            h(UI.Tabs, {
+              modelValue: activeTab.value,
+              items: tabItems,
+              "onUpdate:modelValue": (v) => {
+                activeTab.value = String(v);
+              }
+            }),
+            bodyNode
+          ]);
+        };
+      }
+    });
+    dialogHandle = ctx.ui.openDialog({
+      title: options.initialProvider ? `${driveShortLabel(initialProvider)}网盘登录` : "网盘账号",
+      component: DialogContent
+    });
+    activeAccountDialog = dialogHandle;
+  }
+  function normalizeGroupTitle(item) {
+    const key = shareKeyOf(item);
+    const resolved = resolvedPosters[key];
+    const raw = String(resolved?.displayTitle || item?.displayTitle || item?.title || "").replace(/[\(\[（【][^)\]）】]*(?:4k|2160p|1080p|hdr|remux|高码|国语|中字|双语|全集|完结|\d+集)[^)\]）】]*[\)\]）】]/gi, "").replace(/(?:19|20)\d{2}/g, "").replace(/[^\p{L}\p{N}]+/gu, "").trim().toLowerCase();
+    return raw || key;
+  }
+  function hasReadyMediaId(item, state) {
+    const id = Number(state?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0);
+    return id > 0 && (state?.status === "done" || Boolean(item?.transferred));
+  }
+  function rankSourceCandidate(item) {
+    const key = shareKeyOf(item);
+    const state = cardStates[key];
+    const done = hasReadyMediaId(item, state);
+    const loggedIn = Boolean(accountsState[item?.driveType]?.loggedIn);
+    const q = Number(item?.qualityScore || 0);
+    return (done ? 1e4 : 0) + (loggedIn ? 1e3 : 0) + q;
+  }
+  function groupPreviewItems(rawItems) {
+    if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
+    const groups = /* @__PURE__ */ new Map();
+    for (const item of rawItems) {
+      const gKey = normalizeGroupTitle(item);
+      let bucket = groups.get(gKey);
+      if (!bucket) {
+        bucket = [];
+        groups.set(gKey, bucket);
+      }
+      bucket.push(item);
+    }
+    const aggregated = [];
+    for (const bucket of groups.values()) {
+      const sorted = [...bucket].sort((a, b) => rankSourceCandidate(b) - rankSourceCandidate(a));
+      const primary = sorted[0];
+      const fallbacks = sorted.slice(1, 6);
+      let groupPoster = primary.poster || resolvedPosters[shareKeyOf(primary)]?.poster || "";
+      let groupYear = primary.year || resolvedPosters[shareKeyOf(primary)]?.year || 0;
+      if (!groupPoster) {
+        for (const cand of sorted) {
+          const p = cand.poster || resolvedPosters[shareKeyOf(cand)]?.poster || "";
+          if (p) {
+            groupPoster = p;
+            break;
+          }
+        }
+      }
+      if (!groupYear) {
+        for (const cand of sorted) {
+          const y = cand.year || resolvedPosters[shareKeyOf(cand)]?.year || 0;
+          if (y) {
+            groupYear = y;
+            break;
+          }
+        }
+      }
+      aggregated.push({
+        ...primary,
+        poster: groupPoster || primary.poster,
+        year: groupYear || primary.year,
+        sourceCount: sorted.length,
+        fallbacks
+      });
+    }
+    const withPoster = aggregated.filter(
+      (card) => Boolean(card.poster || resolvedPosters[shareKeyOf(card)]?.poster)
+    );
+    return withPoster.length > 0 ? withPoster : aggregated;
+  }
+  const CloudPosterItem = defineComponent({
+    name: "CloudPosterItem",
+    props: {
+      item: { type: Object, required: true },
+      mode: { type: String, default: "full" },
+      isMobile: { type: Boolean, default: false }
+    },
+    setup(props) {
+      return () => {
+        const item = props.item;
+        const key = shareKeyOf(item);
+        const state = cardStates[key];
+        const resolved = resolvedPosters[key];
+        const isLoading = state?.status === "loading";
+        const isDone = hasReadyMediaId(item, state);
+        const title = String(resolved?.displayTitle || item.displayTitle || item.title || "未命名资源");
+        const year = resolved?.year || item.year;
+        const sourceCount = Number(item.sourceCount || 1);
+        const subtitleParts = [];
+        if (year) subtitleParts.push(String(year));
+        if (isDone) subtitleParts.push("已就绪");
+        if (sourceCount > 1) subtitleParts.push(`${sourceCount}源`);
+        else if (!isDone && item.size) subtitleParts.push(String(item.size));
+        const qualityMeta = item.quality || (Array.isArray(item.tags) && item.tags.length > 0 ? String(item.tags[0]) : "") || (item.isDirectLink ? "分享链接" : "");
+        return h(UI.PosterCard, {
+          title,
+          subtitle: subtitleParts.join(" · "),
+          poster: resolved?.poster || item.poster || "",
+          badge: driveShortLabel(item.driveType),
+          meta: qualityMeta,
+          loading: isLoading,
+          loadingText: state?.text || "准备中…",
+          onClick: () => startItemImport(item)
+        });
+      };
+    }
+  });
+  const CloudListRow = defineComponent({
+    name: "CloudListRow",
+    props: {
+      item: { type: Object, required: true },
+      isMobile: { type: Boolean, default: false }
+    },
+    setup(props) {
+      return () => {
+        const item = props.item;
+        const key = shareKeyOf(item);
+        const state = cardStates[key];
+        const resolved = resolvedPosters[key];
+        const isLoading = state?.status === "loading";
+        const isDone = hasReadyMediaId(item, state);
+        const title = String(item.title || resolved?.displayTitle || item.displayTitle || "未命名资源");
+        const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean).slice(0, 4) : [];
+        const dateText = formatShortDate(item.updatedAt || item.datetime || item.date);
+        const metaParts = [];
+        if (item.size) metaParts.push(String(item.size));
+        if (dateText) metaParts.push(dateText);
+        if (item.sourceChannel) metaParts.push(String(item.sourceChannel));
+        const progressPercent = isLoading ? Math.max(5, Math.min(99, Number(state?.progress || 15))) : 0;
+        const actionLabel = isDone ? "立即播放" : "播放";
+        return h(
+          "div",
+          {
+            class: ["cloud-list-row", isLoading ? "is-loading" : "", isDone ? "is-done" : ""],
+            onClick: () => startItemImport(item)
+          },
+          [
+            h("div", { class: "cloud-list-main" }, [
+              h("div", { class: "cloud-list-title-row" }, [
+                h("span", { class: `cloud-drive-badge cloud-drive-${item.driveType || "other"}` }, driveShortLabel(item.driveType)),
+                h("span", { class: "cloud-list-title", title }, title)
+              ]),
+              h("div", { class: "cloud-list-sub" }, [
+                ...tags.map(
+                  (tag) => h(
+                    UI.Tag,
+                    {
+                      type: /4K|2160P|HDR|杜比|REMUX/i.test(String(tag)) ? "info" : "default"
+                    },
+                    () => String(tag)
+                  )
+                ),
+                metaParts.length > 0 ? h("span", { class: "cloud-list-meta" }, metaParts.join(" · ")) : null
+              ])
+            ]),
+            h("div", { class: "cloud-list-action", onClick: (e) => e.stopPropagation() }, [
+              isLoading ? h("span", { class: "cloud-progress-pill" }, [
+                h("span", { class: "cloud-progress-spinner", "aria-hidden": "true" }),
+                h("span", state?.text || `准备中 ${progressPercent}%`)
+              ]) : h(
+                UI.Button,
+                {
+                  size: "small",
+                  variant: isDone ? "primary" : "default",
+                  onClick: () => startItemImport(item)
+                },
+                () => actionLabel
+              )
+            ]),
+            isLoading ? h("div", { class: "cloud-list-progress-track", "aria-hidden": "true" }, [
+              h("div", {
+                class: "cloud-list-progress-bar",
+                style: { width: `${progressPercent}%` }
+              })
+            ]) : null
+          ]
+        );
+      };
+    }
+  });
+  return {
+    searchSections: [
+      {
+        id: "cloud-search",
+        label: "云盘片源",
+        layout: "list",
+        previewLayout: "poster-grid",
+        previewItemComponent: CloudPosterItem,
+        previewTransform: groupPreviewItems,
+        order: 20,
+        showInAll: true,
+        pageSize: 24,
+        filters: [
+          {
+            key: "driveType",
+            label: "",
+            options: [
+              { value: "all", label: "全部" },
+              { value: "quark", label: "夸克" },
+              { value: "115", label: "115" },
+              { value: "guangya", label: "光鸭" }
+            ]
+          }
+        ],
+        sorts: [
+          { value: "default", label: "综合推荐" },
+          { value: "latest", label: "最新发布" }
+        ],
+        toolbarActions: [accountToolbarAction()],
+        itemKey: (item) => shareKeyOf(item),
+        itemComponent: CloudListRow,
+        emptyText: "未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库",
+        emptyAction: {
+          label: "管理网盘账号",
+          onClick: () => openAccountDialog()
+        },
+        async search(query) {
+          const keyword = String(query.keyword || "").trim();
+          const driveType = String(query.filters?.driveType || "all");
+          const sort = String(query.sort || "default");
+          const cursorKey = `${keyword}|${driveType}|${sort}`;
+          if (query.page <= 1) {
+            searchCursorByKey.delete(cursorKey);
+          }
+          const res = await ctx.plugin.invoke("search", {
+            keyword,
+            driveType,
+            sort,
+            page: query.page,
+            cursor: query.page > 1 ? searchCursorByKey.get(cursorKey) || null : null
+          });
+          syncAccounts(res?.accounts);
+          syncActiveJobs(res?.activeJobs);
+          if (res?.nextCursor) {
+            searchCursorByKey.set(cursorKey, res.nextCursor);
+          } else {
+            searchCursorByKey.delete(cursorKey);
+          }
+          const counts = res?.driveCounts || {};
+          const totalCount = typeof counts.all === "number" ? counts.all : typeof res?.total === "number" ? res.total : Array.isArray(res?.items) ? res.items.length : 0;
+          const resultItems = Array.isArray(res?.items) ? res.items : [];
+          queuePosterEnrichment(resultItems, res?.resolvedKeyword || keyword);
+          if (query.page > 1) {
+            return {
+              items: resultItems,
+              hasMore: Boolean(res?.hasMore)
+            };
+          }
+          return {
+            items: resultItems,
+            total: typeof counts.all === "number" ? counts.all : res?.total,
+            hasMore: false,
+            filterOptions: {
+              driveType: [
+                { value: "all", label: "全部", count: totalCount },
+                { value: "quark", label: "夸克", count: Number(counts.quark || 0) },
+                { value: "115", label: "115", count: Number(counts["115"] || 0) },
+                { value: "guangya", label: "光鸭", count: Number(counts.guangya || 0) }
+              ]
+            },
+            toolbarActions: [accountToolbarAction()],
+            notice: res?.resolvedKeyword ? `已按片名「${res.resolvedKeyword}」检索` : void 0
+          };
+        }
+      }
+    ],
+    dispose() {
+      disposed = true;
+      for (const key of [...activePollers.keys()]) {
+        stopPoller(key);
+      }
+      searchCursorByKey.clear();
+      posterRequestedKeys.clear();
+      for (const key of Object.keys(resolvedPosters)) {
+        delete resolvedPosters[key];
+      }
+      activeAccountDialog?.close?.();
+      activeAccountDialog = null;
+      accountDialogOpen = false;
+    }
+  };
+}
+export {
+  register
+};

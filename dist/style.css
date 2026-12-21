@@ -1,0 +1,373 @@
+.cloud-account-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cloud-account-tip {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--status-running-bg, rgba(37, 99, 235, 0.1));
+  color: var(--primary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* Fixed-height body prevents dialog height jump when switching tabs or login modes */
+.cloud-acc-panel {
+  min-height: 288px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.cloud-acc-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--page-secondary);
+  border: 0.5px solid var(--divider);
+}
+
+.cloud-acc-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.cloud-acc-avatar-quark {
+  background: linear-gradient(135deg, #3b82f6 0%, #6366f1 100%);
+}
+
+.cloud-acc-avatar-115 {
+  background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%);
+}
+
+.cloud-acc-avatar-guangya {
+  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+}
+
+.cloud-acc-identity {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cloud-acc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-acc-name {
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-acc-vip {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+  color: #ffffff;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+.cloud-acc-sub {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-acc-online {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(22, 163, 74, 0.12);
+  color: #16a34a;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.cloud-acc-meta-list {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 4px 16px;
+  border-radius: 10px;
+  background: var(--page-secondary);
+  border: 0.5px solid var(--divider);
+}
+
+.cloud-acc-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.cloud-acc-meta-row + .cloud-acc-meta-row {
+  border-top: 0.5px solid var(--divider);
+}
+
+.cloud-acc-meta-label {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.cloud-acc-meta-val {
+  color: var(--text-primary);
+  font-weight: 500;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-acc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.cloud-qr-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.cloud-qr-box {
+  width: 176px;
+  height: 176px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+  overflow: hidden;
+}
+
+.cloud-qr-img {
+  width: 160px;
+  height: 160px;
+  object-fit: contain;
+  display: block;
+}
+
+.cloud-qr-empty {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.cloud-qr-status {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.cloud-manual-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cloud-manual-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cloud-manual-desc {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-tertiary);
+}
+
+.cloud-manual-input {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.cloud-acc-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-top: 0.5px solid var(--divider);
+}
+
+.cloud-acc-low-space {
+  color: #dc2626;
+}
+
+.cloud-list-row {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--card-bg, var(--page-secondary));
+  border: 0.5px solid var(--divider);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.cloud-list-row:hover {
+  background: var(--page-secondary);
+  border-color: var(--border, var(--divider));
+}
+
+.cloud-list-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cloud-list-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-drive-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.cloud-drive-quark {
+  background: #4f46e5;
+}
+
+.cloud-drive-115 {
+  background: #0284c7;
+}
+
+.cloud-drive-guangya {
+  background: #ea580c;
+}
+
+.cloud-drive-other {
+  background: #64748b;
+}
+
+.cloud-list-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-list-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cloud-list-meta {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-tertiary);
+}
+
+.cloud-list-action {
+  flex-shrink: 0;
+}
+
+.cloud-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--status-running-bg, rgba(37, 99, 235, 0.12));
+  color: var(--primary, #2563eb);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.cloud-progress-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.8px solid currentColor;
+  border-right-color: transparent;
+  animation: cloud-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.cloud-list-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: rgba(37, 99, 235, 0.12);
+  pointer-events: none;
+}
+
+.cloud-list-progress-bar {
+  height: 100%;
+  background: var(--primary, #2563eb);
+  transition: width 0.3s ease;
+}
+
+@keyframes cloud-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

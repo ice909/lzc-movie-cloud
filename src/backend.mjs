@@ -1179,7 +1179,95 @@ function resolveExternalSearchKeyword(rawKeyword) {
   return kw
 }
 
+// ---- Uninstall cleanup ----
+
+function isPluginStrm(relPath) {
+  try {
+    const parsed = parseStrmSignedParams(host.userHome.read(relPath))
+    return Boolean(parsed?.provider && parsed?.fid)
+  } catch {
+    return false
+  }
+}
+
+function removeEmptyParents(relPath, baseDir) {
+  const base = normalizeRelPath(baseDir)
+  let dir = normalizeRelPath(relPath).split("/").slice(0, -1).join("/")
+  while (dir && dir !== base && dir.startsWith(`${base}/`)) {
+    try {
+      const entries = host.userHome.list(dir)
+      if (Array.isArray(entries) && entries.length > 0) return
+      host.userHome.delete(dir)
+    } catch {
+      return
+    }
+    dir = dir.split("/").slice(0, -1).join("/")
+  }
+}
+
+function scanCoveringLibrary(settings) {
+  const libs = host.ext.library.list() || []
+  const targetPath = normalizeLibDirPath(settings.strmBaseDir)
+  const covering = libs
+    .filter((l) => l?.id && isSameOrAncestorPath(l.path || "", targetPath))
+    .sort((a, b) => String(b.path || "").length - String(a.path || "").length)[0]
+  if (!covering) return null
+  host.ext.library.scan(Number(covering.id))
+  return covering
+}
+
+// Called by the host before the plugin is uninstalled, once per user that has plugin data.
+// Removes every .strm this plugin generated for the user (recorded transfers plus signed .strm
+// found on disk), drops the transfer records, then rescans the covering library so the scanner
+// removes the corresponding media items.
+function cleanupOnUninstall() {
+  const settings = normalizeSettings(host.settings.all())
+  const targets = new Set()
+  const records = listRawTransferredRecords()
+  for (const rec of records) {
+    for (const f of Array.isArray(rec?.files) ? rec.files : []) {
+      const rel = normalizeRelPath(f?.strmPath)
+      if (rel) targets.add(rel)
+    }
+  }
+  const inventory = scanDiskStrmInventory(settings.strmBaseDir)
+  if (inventory) {
+    for (const rel of inventory.strmFiles.keys()) {
+      if (!targets.has(rel) && isPluginStrm(rel)) targets.add(rel)
+    }
+  }
+
+  let removed = 0
+  for (const rel of targets) {
+    try {
+      host.userHome.delete(rel)
+      removed += 1
+      removeEmptyParents(rel, settings.strmBaseDir)
+    } catch (err) {
+      host.log.warn("uninstall: delete .strm failed", { path: rel, error: String(err?.message || err) })
+    }
+  }
+  for (const rec of records) {
+    if (rec?.id) removeTransferredRecordKv(rec.id)
+  }
+
+  let scanned = false
+  if (removed > 0) {
+    try {
+      scanned = Boolean(scanCoveringLibrary(settings))
+    } catch (err) {
+      host.log.warn("uninstall: library scan failed", { error: String(err?.message || err) })
+    }
+  }
+  return { removed, scanned }
+}
+
 export default {
+  hooks: {
+    async onUninstall() {
+      return cleanupOnUninstall()
+    },
+  },
   actions: {
     async getAccounts() {
       return {

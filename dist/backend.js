@@ -4886,7 +4886,7 @@ function resolveExternalSearchKeyword(rawKeyword) {
 function isPluginStrm(relPath) {
   try {
     const parsed = parseStrmSignedParams(host.userHome.read(relPath));
-    return Boolean(parsed?.provider && parsed?.fid);
+    return Boolean(parsed?.provider && parsed?.fid && parsed.url.includes("/plugins/cloud/stream/"));
   } catch {
     return false;
   }
@@ -4916,17 +4916,19 @@ function scanCoveringLibrary(settings) {
 function cleanupOnUninstall() {
   const settings = normalizeSettings(host.settings.all());
   const targets = /* @__PURE__ */ new Set();
+  const base = normalizeRelPath(settings.strmBaseDir);
+  const inBase = (rel) => rel.startsWith(`${base}/`) && rel.toLowerCase().endsWith(".strm") && !rel.includes("..");
   const records = listRawTransferredRecords();
   for (const rec of records) {
     for (const f of Array.isArray(rec?.files) ? rec.files : []) {
       const rel = normalizeRelPath(f?.strmPath);
-      if (rel) targets.add(rel);
+      if (rel && inBase(rel)) targets.add(rel);
     }
   }
   const inventory = scanDiskStrmInventory(settings.strmBaseDir);
   if (inventory) {
     for (const rel of inventory.strmFiles.keys()) {
-      if (!targets.has(rel) && isPluginStrm(rel)) targets.add(rel);
+      if (!targets.has(rel) && inBase(rel) && isPluginStrm(rel)) targets.add(rel);
     }
   }
   let removed = 0;

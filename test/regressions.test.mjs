@@ -406,10 +406,15 @@ test("disk reconciliation prunes host-deleted zombies, protects re-transferred f
   fsTree.set("云盘影视/A (2020)/A (2020).strm", "/s/plugins/cloud/stream/A.mkv?provider=quark&fid=f1\n")
   fsTree.set("云盘影视/B (2021)/B (2021).strm", "/s/plugins/cloud/stream/B.mkv?provider=115&fid=f2\n")
   fsTree.set("云盘影视/Mine/Mine.strm", "https://example.com/my-own.mkv\n")
+  fsTree.set("云盘影视/Other/Other.strm", "https://other.example/stream/x.mkv?provider=quark&fid=zz\n")
+  fsTree.set("别处/Keep.strm", "/s/plugins/cloud/stream/K.mkv?provider=quark&fid=k1\n")
   kvUser.set("transferred:item:r1", {
     id: "r1",
     createdAt: 1,
-    files: [{ fid: "f1", strmPath: "云盘影视/A (2020)/A (2020).strm" }],
+    files: [
+      { fid: "f1", strmPath: "云盘影视/A (2020)/A (2020).strm" },
+      { fid: "k1", strmPath: "别处/Keep.strm" },
+    ],
   })
   parentScannedId = 0
   assert.equal(typeof plugin.hooks.onUninstall, "function")
@@ -417,6 +422,6 @@ test("disk reconciliation prunes host-deleted zombies, protects re-transferred f
   assert.equal(cleaned.removed, 2)
   assert.equal(cleaned.scanned, true)
   assert.equal(parentScannedId, 99)
-  assert.deepEqual([...fsTree.keys()], ["云盘影视/Mine/Mine.strm"])
+  assert.deepEqual([...fsTree.keys()].sort(), ["云盘影视/Mine/Mine.strm", "云盘影视/Other/Other.strm", "别处/Keep.strm"].sort())
   assert.equal([...kvUser.keys()].some((k) => k.startsWith("transferred:item:")), false)
 })

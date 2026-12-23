@@ -1266,7 +1266,10 @@ function cleanupOnUninstall() {
 
 export default {
   hooks: {
-    async onUninstall() {
+    // Plain uninstall keeps every business record so a reinstall restores playback;
+    // only "delete plugin data" (purge) removes the generated .strm files and records.
+    async onUninstall(payload) {
+      if (payload?.purge !== true) return { removed: 0, scanned: false, kept: true }
       return cleanupOnUninstall()
     },
   },

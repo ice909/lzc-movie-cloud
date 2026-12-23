@@ -401,7 +401,7 @@ test("disk reconciliation prunes host-deleted zombies, protects re-transferred f
   assert.equal(normalizeTitleSymbols("ＴＦ ② 圈土重来 (2009)").replace(/\s+/g, " ").trim(), "TF 2 圈土重来 (2009)")
   assert.deepEqual(cleanMediaTitle("TF ② 圈土重来 (2009)"), { title: "TF 2 圈土重来", year: 2009 })
 
-  // Uninstall hook removes recorded + signed .strm files (not user-authored ones), drops records and rescans
+  // Plain uninstall keeps data; purge uninstall removes recorded + signed .strm files (not user-authored ones), drops records and rescans
   fsTree.clear()
   fsTree.set("云盘影视/A (2020)/A (2020).strm", "/s/plugins/cloud/stream/A.mkv?provider=quark&fid=f1\n")
   fsTree.set("云盘影视/B (2021)/B (2021).strm", "/s/plugins/cloud/stream/B.mkv?provider=115&fid=f2\n")
@@ -418,7 +418,12 @@ test("disk reconciliation prunes host-deleted zombies, protects re-transferred f
   })
   parentScannedId = 0
   assert.equal(typeof plugin.hooks.onUninstall, "function")
-  const cleaned = await plugin.hooks.onUninstall({ userId: "u1", purge: false })
+  const kept = await plugin.hooks.onUninstall({ userId: "u1", purge: false })
+  assert.equal(kept.removed, 0)
+  assert.equal(fsTree.size, 5)
+  assert.equal([...kvUser.keys()].some((k) => k.startsWith("transferred:item:")), true)
+  assert.equal(parentScannedId, 0)
+  const cleaned = await plugin.hooks.onUninstall({ userId: "u1", purge: true })
   assert.equal(cleaned.removed, 2)
   assert.equal(cleaned.scanned, true)
   assert.equal(parentScannedId, 99)

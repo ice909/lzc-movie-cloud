@@ -23,8 +23,8 @@
   ],
   "uninstall": {
     "dataDescription": {
-      "zh": "网盘账号及登录状态、插件设置、转存记录和已入库的影片",
-      "en": "Cloud drive accounts and login state, plugin settings, transfer records, and added movies"
+      "zh": "包含已入库的影片",
+      "en": "including the movies it added"
     },
     "affectsMedia": true
   },

@@ -2,7 +2,7 @@
   "apiVersion": "2.0",
   "id": "cloud",
   "name": "云盘片源",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "minAppVersion": "1.0.8",
   "author": "LazyCat",
   "description": "集成网盘聚合片源搜索与光鸭云盘、115网盘、夸克网盘一键播放，支持在搜索页直接展示匹配封面与片源列表。",

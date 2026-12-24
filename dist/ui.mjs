@@ -9,7 +9,7 @@ function driveShortLabel(driveType) {
   const hit = DRIVE_LIST.find((d) => d.key === driveType);
   return hit ? hit.short : String(driveType || "网盘");
 }
-var MAX_POSTER_ENRICH_BATCH = 12;
+var MAX_POSTER_ENRICH_BATCH = 6;
 function shareKeyOf(item) {
   if (item?.shareKey) return String(item.shareKey);
   const drive = String(item?.driveType || "").trim();
@@ -17,16 +17,22 @@ function shareKeyOf(item) {
   return `${drive}:${shareId}`;
 }
 function normalizeTitleText(value) {
-  const base = String(value || "").replace(
-    /[\(\[（【][^)\]）】]*(?:4k|2160p|1080p|720p|hdr|remux|bluray|blu-ray|web-dl|高码|国语|粤语|中字|双语|简繁|杜比|全景声|全集|完结|\d+集|夸克|115|光鸭|网盘|云盘)[^)\]）】]*[\)\]）】]/gi,
+  let base = String(value || "").replace(
+    /[\(\[（【][^)\]）】]*(?:4k|2160p|1080p|720p|hdr|remux|bluray|blu-ray|web-dl|高码|国语|粤语|中字|双语|简繁|杜比|全景声|全集|完结|\d+集|合集|部曲|系列|夸克|115|光鸭|网盘|云盘)[^)\]）】]*[\)\]）】]/gi,
     " "
-  ).replace(/[\(\[（【]\s*(?:19|20)\d{2}\s*[\)\]）】]/g, " ").replace(/^(?:【(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^】]{0,8}】|\[(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^\]]{0,8}\])\s*/gi, " ").replace(/^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|动漫|动画|夸克|115|光鸭)\s*[:：丨|｜\-]\s*/i, " ").replace(
+  ).replace(/[\(\[（【]\s*(?:19|20)\d{2}(?:\s*[-~至]\s*(?:19|20)\d{2})?\s*[\)\]）】]/g, " ").replace(/^(?:【(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^】]{0,8}】|\[(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^\]]{0,8}\])\s*/gi, " ").replace(/^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|动漫|动画|夸克|115|光鸭)\s*[:：丨|｜\-]\s*/i, " ").replace(
     /(?:^|[\s._\-·|丨｜/\\])(?:4k|2160p|1080p|720p|uhd|fhd|remux|bluray|blu-ray|web-dl|webrip|hdr10\+?|hdr|dv|dovi|hevc|x265|x264|h\.?265|h\.?264|60fps|120fps|\d+(?:\.\d+)?\s*[tgm]b)\b.*$/i,
     " "
   ).replace(
     /(?:^|[\s._\-·|丨｜/\\])(?:杜比视界|杜比全景声|高码率?|内封简繁|国粤双语|中文字幕|中字|全\s*\d+\s*[集话期]|更新至\s*\d+\s*[集话期]|完结)(?:[\s._\-·|丨｜/\\].*|$)/i,
     " "
+  ).replace(/\s+/g, " ").trim();
+  const bilingualMatch = /^((?:[A-Za-z][\u4e00-\u9fff]|[\u4e00-\u9fff]{2})[\u4e00-\u9fff0-9：:·\-—]*)\s+[A-Za-z]{2,}[A-Za-z0-9'’:.,\-\s]*$/.exec(
+    base
   );
+  if (bilingualMatch?.[1]) {
+    base = bilingualMatch[1];
+  }
   const strippedYear = base.replace(/(?:19|20)\d{2}/g, " ").replace(/[^\p{L}\p{N}]+/gu, "").trim().toLowerCase();
   if (strippedYear) return strippedYear;
   return base.replace(/[^\p{L}\p{N}]+/gu, "").trim().toLowerCase();
@@ -95,13 +101,20 @@ function register(ctx) {
   const cardStates = reactive({});
   const resolvedPosters = reactive({});
   const posterRequestedKeys = /* @__PURE__ */ new Set();
+  const verifiedStates = reactive({});
+  const verifyRequestedKeys = /* @__PURE__ */ new Set();
   const activePollers = /* @__PURE__ */ new Map();
   const searchCursorByKey = /* @__PURE__ */ new Map();
   let disposed = false;
   let accountDialogOpen = false;
   let activeAccountDialog = null;
+  let lastPreviewKeyword = "";
   function queuePosterEnrichment(items, keyword) {
     if (!Array.isArray(items) || items.length === 0) return;
+    const currentReps = groupPreviewItems(items);
+    if (currentReps.length > 0 && currentReps.every((card) => cardHasPoster(card))) {
+      return;
+    }
     const coveredTitles = /* @__PURE__ */ new Set();
     const driveBuckets = /* @__PURE__ */ new Map();
     for (const d of DRIVE_LIST) {
@@ -149,8 +162,9 @@ function register(ctx) {
         if (!progressed) break;
       }
     };
-    runRoundRobinPass((entry) => !coveredTitles.has(entry.titleKey));
-    runRoundRobinPass((entry) => !coveredDriveTitles.has(`${entry.driveKey}|${entry.titleKey}`));
+    runRoundRobinPass(
+      (entry) => !coveredTitles.has(entry.titleKey) || !coveredDriveTitles.has(`${entry.driveKey}|${entry.titleKey}`)
+    );
     runRoundRobinPass(() => true);
     if (picked.length === 0) return;
     const batch = picked.map(({ item, key }) => {
@@ -161,18 +175,50 @@ function register(ctx) {
         year: Number(item.year || 0) || 0
       };
     });
-    ctx.plugin.invoke("resolvePosters", { keyword: String(keyword || ""), items: batch }).then((res) => {
-      if (disposed) return;
-      const posters = res?.posters;
-      if (!posters || typeof posters !== "object") return;
-      for (const [key, meta] of Object.entries(posters)) {
-        if (meta && (meta.poster || meta.displayTitle || meta.year)) {
-          resolvedPosters[key] = {
-            poster: String(meta.poster || ""),
-            displayTitle: String(meta.displayTitle || ""),
-            year: Number(meta.year || 0) || 0
-          };
+    for (const entry of batch) {
+      ctx.plugin.invoke("resolvePosters", { keyword: String(keyword || ""), items: [entry] }).then((res) => {
+        if (disposed) return;
+        const posters = res?.posters;
+        if (!posters || typeof posters !== "object") return;
+        for (const [key, meta] of Object.entries(posters)) {
+          if (meta && (meta.poster || meta.displayTitle || meta.year)) {
+            resolvedPosters[key] = {
+              poster: String(meta.poster || ""),
+              displayTitle: String(meta.displayTitle || ""),
+              year: Number(meta.year || 0) || 0
+            };
+          }
         }
+      }).catch(() => {
+      });
+    }
+  }
+  function queueHitVerification(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const batch = [];
+    const seenKeys = /* @__PURE__ */ new Set();
+    for (const item of items) {
+      if (batch.length >= 8) break;
+      const key = shareKeyOf(item);
+      if (!key || seenKeys.has(key) || verifyRequestedKeys.has(key) || verifiedStates[key]) continue;
+      if (item.verified || item.warning || item.transferred) continue;
+      seenKeys.add(key);
+      verifyRequestedKeys.add(key);
+      batch.push({
+        shareKey: key,
+        driveType: String(item.driveType || ""),
+        shareId: String(item.shareId || ""),
+        password: String(item.password || "")
+      });
+    }
+    if (batch.length === 0) return;
+    ctx.plugin.invoke("verifyHits", { items: batch }).then((res) => {
+      if (disposed) return;
+      for (const key of Array.isArray(res?.alive) ? res.alive : []) {
+        if (key) verifiedStates[key] = "alive";
+      }
+      for (const key of Array.isArray(res?.dead) ? res.dead : []) {
+        if (key) verifiedStates[key] = "dead";
       }
     }).catch(() => {
     });
@@ -780,48 +826,72 @@ function register(ctx) {
     const q = Number(item?.qualityScore || 0);
     return (done ? 1e4 : 0) + (loggedIn ? 1e3 : 0) + q;
   }
-  function interleaveCardsByDrive(cards) {
+  function cardHasPoster(card) {
+    return Boolean(card?.poster || resolvedPosters[shareKeyOf(card)]?.poster);
+  }
+  function rankPreviewCard(card) {
+    return rankSourceCandidate(card) + (cardHasPoster(card) ? 100 : 0);
+  }
+  function scoreDriveRepresentative(card, idxInDrive, activeKw, consensusTitleKey) {
+    let score = rankSourceCandidate(card);
+    const tKey = String(card?.__titleKey || "");
+    if (activeKw && tKey) {
+      if (tKey === activeKw) score += 600;
+      else if (tKey.startsWith(activeKw)) score += 250;
+    }
+    if (consensusTitleKey && tKey === consensusTitleKey) {
+      score += 150;
+    }
+    if (cardHasPoster(card)) {
+      score += 100;
+    }
+    score += Math.min(30, Math.max(0, (Number(card?.sourceCount || 1) - 1) * 5));
+    score -= idxInDrive * 10;
+    return score;
+  }
+  function pickOneRepresentativePerDrive(cards, activeKw, consensusTitleKey) {
     if (cards.length <= 1) return cards;
-    const queues = /* @__PURE__ */ new Map();
-    const firstSeenOrder = /* @__PURE__ */ new Map();
+    const driveBuckets = /* @__PURE__ */ new Map();
+    const firstDriveIdx = /* @__PURE__ */ new Map();
     cards.forEach((card, idx) => {
       const driveKey = String(card?.driveType || "other").trim() || "other";
-      if (!queues.has(driveKey)) {
-        queues.set(driveKey, []);
-        firstSeenOrder.set(driveKey, idx);
+      if (!driveBuckets.has(driveKey)) {
+        driveBuckets.set(driveKey, []);
+        firstDriveIdx.set(driveKey, idx);
       }
-      queues.get(driveKey).push(card);
+      driveBuckets.get(driveKey).push(card);
     });
-    if (queues.size <= 1) {
-      const onlyQueue = [...queues.values()][0] || [];
-      return [...onlyQueue].sort((a, b) => rankSourceCandidate(b) - rankSourceCandidate(a));
-    }
-    const sortedQueues = [...queues.entries()].map(([driveKey, list]) => ({
-      driveKey,
-      firstIdx: firstSeenOrder.get(driveKey) ?? 0,
-      items: [...list].sort((a, b) => rankSourceCandidate(b) - rankSourceCandidate(a))
-    })).sort(
-      (a, b) => rankSourceCandidate(b.items[0]) - rankSourceCandidate(a.items[0]) || a.firstIdx - b.firstIdx
-    );
-    const result = [];
-    let round = 0;
-    while (result.length < cards.length) {
-      let addedInRound = false;
-      for (const q of sortedQueues) {
-        if (round < q.items.length) {
-          result.push(q.items[round]);
-          addedInRound = true;
+    const representatives = [];
+    for (const [driveKey, list] of driveBuckets.entries()) {
+      let bestCard = list[0];
+      let bestScore = -Infinity;
+      list.forEach((cand, idxInDrive) => {
+        const s = scoreDriveRepresentative(cand, idxInDrive, activeKw, consensusTitleKey);
+        if (s > bestScore) {
+          bestScore = s;
+          bestCard = cand;
         }
-      }
-      if (!addedInRound) break;
-      round += 1;
+      });
+      representatives.push({
+        driveKey,
+        firstIdx: firstDriveIdx.get(driveKey) ?? 0,
+        card: {
+          ...bestCard,
+          key: `drive:${driveKey}`
+        }
+      });
     }
-    return result;
+    representatives.sort(
+      (a, b) => rankPreviewCard(b.card) - rankPreviewCard(a.card) || a.firstIdx - b.firstIdx
+    );
+    return representatives.map((entry) => entry.card);
   }
   function groupPreviewItems(rawItems) {
     if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
+    const liveItems = rawItems.filter((item) => verifiedStates[shareKeyOf(item)] !== "dead");
+    if (liveItems.length === 0) return [];
     const rawToCanonicalKey = /* @__PURE__ */ new Map();
-    const itemMetaList = rawItems.map((item) => {
+    const itemMetaList = liveItems.map((item) => {
       const sKey = shareKeyOf(item);
       const resolved = resolvedPosters[sKey];
       const rawKey = rawTitleKeyOf(item);
@@ -836,7 +906,7 @@ function register(ctx) {
       const tKey = resolvedKey || rawToCanonicalKey.get(rawKey) || rawKey;
       let group = titleGroups.get(tKey);
       if (!group) {
-        group = { allItems: [], byDrive: /* @__PURE__ */ new Map() };
+        group = { tKey, orderIdx: titleGroups.size, allItems: [], byDrive: /* @__PURE__ */ new Map() };
         titleGroups.set(tKey, group);
       }
       group.allItems.push(item);
@@ -847,6 +917,18 @@ function register(ctx) {
         group.byDrive.set(driveKey, driveBucket);
       }
       driveBucket.push(item);
+    }
+    const normKw = normalizeTitleText(lastPreviewKeyword);
+    const activeKw = normKw && [...titleGroups.keys()].some((k) => k.includes(normKw) || normKw.includes(k)) ? normKw : "";
+    let consensusTitleKey = "";
+    let bestConsensusScore = -Infinity;
+    for (const group of titleGroups.values()) {
+      const kwScore = activeKw && group.tKey === activeKw ? 600 : activeKw && group.tKey.startsWith(activeKw) ? 250 : 0;
+      const cScore = kwScore + group.byDrive.size * 40 - group.orderIdx * 10;
+      if (cScore > bestConsensusScore) {
+        bestConsensusScore = cScore;
+        consensusTitleKey = group.tKey;
+      }
     }
     const aggregated = [];
     for (const group of titleGroups.values()) {
@@ -873,7 +955,7 @@ function register(ctx) {
         }
         if (sharedPoster && sharedYear && sharedDisplayTitle) break;
       }
-      for (const driveBucket of group.byDrive.values()) {
+      for (const [driveKey, driveBucket] of group.byDrive.entries()) {
         const sorted = [...driveBucket].sort(
           (a, b) => rankSourceCandidate(b) - rankSourceCandidate(a)
         );
@@ -909,7 +991,8 @@ function register(ctx) {
         const finalDisplayTitle = primaryResolved?.displayTitle || cardPosterTitle || sharedDisplayTitle || primary.displayTitle || primary.title;
         aggregated.push({
           ...primary,
-          key: primaryKey,
+          __titleKey: group.tKey,
+          key: `drive:${driveKey}`,
           displayTitle: finalDisplayTitle,
           poster: finalPoster,
           year: finalYear,
@@ -918,11 +1001,7 @@ function register(ctx) {
         });
       }
     }
-    const withPoster = aggregated.filter(
-      (card) => Boolean(card.poster || resolvedPosters[shareKeyOf(card)]?.poster)
-    );
-    const visibleCards = withPoster.length > 0 ? withPoster : aggregated;
-    return interleaveCardsByDrive(visibleCards);
+    return pickOneRepresentativePerDrive(aggregated, activeKw, consensusTitleKey);
   }
   const CloudPosterItem = defineComponent({
     name: "CloudPosterItem",
@@ -1095,7 +1174,14 @@ function register(ctx) {
           const counts = res?.driveCounts || {};
           const totalCount = typeof counts.all === "number" ? counts.all : typeof res?.total === "number" ? res.total : Array.isArray(res?.items) ? res.items.length : 0;
           const resultItems = Array.isArray(res?.items) ? res.items : [];
-          queuePosterEnrichment(resultItems, res?.resolvedKeyword || keyword);
+          const effectiveKeyword = String(res?.resolvedKeyword || keyword || "").trim();
+          if (query.page <= 1) {
+            lastPreviewKeyword = effectiveKeyword;
+            if (driveType === "all") {
+              queuePosterEnrichment(resultItems, effectiveKeyword);
+            }
+            queueHitVerification(resultItems);
+          }
           if (query.page > 1) {
             return {
               items: resultItems,
@@ -1125,10 +1211,15 @@ function register(ctx) {
       for (const key of [...activePollers.keys()]) {
         stopPoller(key);
       }
+      lastPreviewKeyword = "";
       searchCursorByKey.clear();
       posterRequestedKeys.clear();
+      verifyRequestedKeys.clear();
       for (const key of Object.keys(resolvedPosters)) {
         delete resolvedPosters[key];
+      }
+      for (const key of Object.keys(verifiedStates)) {
+        delete verifiedStates[key];
       }
       activeAccountDialog?.close?.();
       activeAccountDialog = null;

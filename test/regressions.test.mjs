@@ -574,6 +574,8 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
   })
   const cards1 = searchSec.previewTransform(res1.items)
   assert.equal(cards1.length, 3)
+  // Because all 3 representative cards already share quark's poster, zero background resolvePosters RPC is needed
+  assert.equal(resolvePostersBatches.length, 0)
   assert.deepEqual(
     [...cards1].map((c) => c.driveType),
     ["115", "quark", "guangya"]
@@ -588,8 +590,8 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
   assert.equal(card115.fallbacks.length, 1)
   assert.equal(card115.fallbacks[0].shareKey, "115:s2")
 
-  // Case 2: Top 15 results dominated by Quark + tail results from 115 and Guangya (no initial posters)
-  // Verify queuePosterEnrichment samples all 3 drives evenly and round-robin places all 3 drives in top 3 slots
+  // Case 2: 15 leading Quark items across 5 movies + tail 115 and Guangya items (no initial posters)
+  // Verify strictly 1 aggregated card per active drive (3 cards total) and uniform <=6 fallback poster sampling
   resolvePostersBatches.length = 0
   const quarkFlood = Array.from({ length: 15 }, (_, i) => ({
     shareKey: `quark:hp_${i + 1}`,
@@ -600,13 +602,13 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
     year: 2001 + (i % 5),
     driveType: "quark",
   }))
-  const tail115 = {
-    shareKey: "115:hp_phoenix",
-    shareId: "hp_phoenix",
-    title: "哈利波特与凤凰社 2160P",
-    displayTitle: "哈利波特与凤凰社",
+  const siblingUnscraped115 = {
+    shareKey: "115:hp_prince_dup",
+    shareId: "hp_prince_dup",
+    title: "Harry.Potter.Half.Blood.Prince.2009.2160p",
+    displayTitle: "Harry Potter Half Blood Prince",
     poster: "",
-    year: 2007,
+    year: 0,
     driveType: "115",
   }
   const tailGuangya = {
@@ -618,25 +620,14 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
     year: 2009,
     driveType: "guangya",
   }
-  const siblingUnscraped = {
-    shareKey: "115:hp_prince_dup",
-    shareId: "hp_prince_dup",
-    title: "Harry.Potter.Half.Blood.Prince.2009.2160p",
-    displayTitle: "Harry Potter Half Blood Prince",
-    poster: "",
-    year: 0,
-    driveType: "115",
-  }
 
   mockPostersMap = {
     "quark:hp_1": { poster: "/posters/hp1.jpg", displayTitle: "哈利波特第1部", year: 2001 },
-    "quark:hp_2": { poster: "/posters/hp2.jpg", displayTitle: "哈利波特第2部", year: 2002 },
-    "115:hp_phoenix": { poster: "/posters/hp5.jpg", displayTitle: "哈利波特与凤凰社", year: 2007 },
     "guangya:hp_prince": { poster: "/posters/hp6.jpg", displayTitle: "哈利·波特与混血王子", year: 2009 },
   }
   mockSearchResponse = {
-    items: [...quarkFlood, tail115, tailGuangya, siblingUnscraped],
-    driveCounts: { all: 18, quark: 15, "115": 2, guangya: 1 },
+    items: [...quarkFlood, siblingUnscraped115, tailGuangya],
+    driveCounts: { all: 17, quark: 15, "115": 1, guangya: 1 },
     accounts: [
       { provider: "quark", loggedIn: false },
       { provider: "115", loggedIn: false },
@@ -644,6 +635,9 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
     ],
     activeJobs: [],
   }
+
+  const beforeCards2 = searchSec.previewTransform(mockSearchResponse.items)
+  assert.equal(beforeCards2.length, 3, "Strictly 1 card per active drive before poster scrape")
 
   const res2 = await searchSec.search({
     keyword: "哈利波特",
@@ -654,21 +648,183 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
   })
   await new Promise((r) => setTimeout(r, 10))
 
-  assert.equal(resolvePostersBatches.length, 1)
-  const sampledKeys = resolvePostersBatches[0].map((it) => it.shareKey)
-  assert.ok(sampledKeys.length <= 12)
-  assert.ok(sampledKeys.includes("115:hp_phoenix"), "115 tail item must be sampled despite 15 leading Quark items")
-  assert.ok(sampledKeys.includes("guangya:hp_prince"), "Guangya tail item must be sampled despite 15 leading Quark items")
+  assert.ok(resolvePostersBatches.length >= 1 && resolvePostersBatches.length <= 6)
+  const sampledKeys = resolvePostersBatches.flat().map((it) => it.shareKey)
+  assert.ok(sampledKeys.length <= 6)
+  assert.ok(sampledKeys.includes("guangya:hp_prince") || sampledKeys.includes("115:hp_prince_dup"))
 
   const cards2 = searchSec.previewTransform(res2.items)
-  const top3Drives = new Set(cards2.slice(0, 3).map((c) => c.driveType))
-  assert.deepEqual(top3Drives, new Set(["quark", "115", "guangya"]))
+  assert.equal(cards2.length, 3, "Strictly 1 card per active drive after poster scrape (never >3 or shrinking)")
+  assert.deepEqual(
+    new Set([...cards2].map((c) => c.driveType)),
+    new Set(["quark", "115", "guangya"])
+  )
 
-  const bridged115 = cards2.find((c) => c.shareKey === "115:hp_prince_dup")
+  const bridged115 = cards2.find((c) => c.driveType === "115")
   assert.ok(bridged115)
   assert.equal(bridged115.poster, "/posters/hp6.jpg")
   assert.equal(bridged115.displayTitle, "哈利·波特与混血王子")
   assert.equal(bridged115.year, 2009)
 
+  // Case 3: "钢铁侠" search across drives picks exact keyword match per drive, merges bilingual+trilogy at T=0,
+  // and keeps exact same per-drive card count before and after partial poster resolution
+  mockPostersMap = {
+    "quark:im_pack": { poster: "/posters/im1.jpg", displayTitle: "钢铁侠", year: 2008 },
+  }
+  mockSearchResponse = {
+    items: [
+      {
+        shareKey: "quark:im3",
+        shareId: "im3",
+        title: "钢铁侠3 (2013) 4K",
+        displayTitle: "钢铁侠3",
+        poster: "",
+        year: 2013,
+        driveType: "quark",
+      },
+      {
+        shareKey: "quark:im_pack",
+        shareId: "im_pack",
+        title: "钢铁侠[三部合集] (2008-2013) [4K.REMUX]",
+        displayTitle: "钢铁侠",
+        poster: "",
+        year: 2013,
+        driveType: "quark",
+      },
+      {
+        shareKey: "quark:im1_bi",
+        shareId: "im1_bi",
+        title: "钢铁侠 Iron Man (2008) 2160p",
+        displayTitle: "钢铁侠 Iron Man",
+        poster: "",
+        year: 2008,
+        driveType: "quark",
+      },
+      {
+        shareKey: "quark:avengers",
+        shareId: "avengers",
+        title: "复仇者联盟 (2012) 4K",
+        displayTitle: "复仇者联盟",
+        poster: "",
+        year: 2012,
+        driveType: "quark",
+      },
+      {
+        shareKey: "115:im1_115",
+        shareId: "im1_115",
+        title: "钢铁侠 (2008) 4K REMUX",
+        displayTitle: "钢铁侠",
+        poster: "",
+        year: 2008,
+        driveType: "115",
+      },
+      {
+        shareKey: "guangya:im3_gy",
+        shareId: "im3_gy",
+        title: "钢铁侠3 (2013) 1080P",
+        displayTitle: "钢铁侠3",
+        poster: "",
+        year: 2013,
+        driveType: "guangya",
+      },
+    ],
+    driveCounts: { all: 6, quark: 4, "115": 1, guangya: 1 },
+    accounts: [
+      { provider: "quark", loggedIn: false },
+      { provider: "115", loggedIn: false },
+      { provider: "guangya", loggedIn: false },
+    ],
+    activeJobs: [],
+  }
+
+  const res3Promise = searchSec.search({
+    keyword: "钢铁侠",
+    page: 1,
+    pageSize: 24,
+    filters: { driveType: "all" },
+    sort: "default",
+  })
+  const res3 = await res3Promise
+  const immediateCards3 = searchSec.previewTransform(res3.items)
+  assert.equal(immediateCards3.length, 3)
+
+  await new Promise((r) => setTimeout(r, 10))
+
+  const afterScrape3 = searchSec.previewTransform(res3.items)
+  assert.equal(afterScrape3.length, 3, "Card count stays strictly 3 (1 per drive) after scrape")
+  const quarkCard3 = afterScrape3.find((c) => c.driveType === "quark")
+  const p115Card3 = afterScrape3.find((c) => c.driveType === "115")
+  const gyCard3 = afterScrape3.find((c) => c.driveType === "guangya")
+  assert.equal(quarkCard3.displayTitle, "钢铁侠")
+  assert.equal(quarkCard3.sourceCount, 2, "Trilogy + bilingual Iron Man 1 merged on Quark")
+  assert.equal(quarkCard3.poster, "/posters/im1.jpg")
+  assert.equal(p115Card3.displayTitle, "钢铁侠")
+  assert.equal(p115Card3.poster, "/posters/im1.jpg", "115 shares Quark poster for Iron Man 1")
+  assert.equal(gyCard3.displayTitle, "钢铁侠3", "Guangya keeps its own best match without being dropped")
+
   uiReg.dispose()
+})
+
+test("resolvePosters prefers exact title match over popular sequels and ignores collection range year", async () => {
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  const cacheStore = new Map()
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Map,
+    Set,
+    Error,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    Uint8Array,
+    host: {
+      cache: {
+        get: (k) => (cacheStore.has(k) ? { found: true, value: cacheStore.get(k) } : { found: false }),
+        put: (k, v) => cacheStore.set(k, v),
+      },
+      kv: { get: () => ({ found: false }), set() {}, delete() {} },
+      settings: { all: () => ({}) },
+      log: { info() {}, warn() {}, error() {} },
+      ext: {
+        media: {
+          resolveMetadata: () => [
+            { ID: "68721", Kind: "movie", Title: "钢铁侠3", OriginalTitle: "Iron Man 3", ProductionYear: 2013, PosterURL: "/posters/im3.jpg" },
+            { ID: "1726", Kind: "movie", Title: "钢铁侠", OriginalTitle: "Iron Man", ProductionYear: 2008, PosterURL: "/posters/im1.jpg" },
+            { ID: "10138", Kind: "movie", Title: "钢铁侠2", OriginalTitle: "Iron Man 2", ProductionYear: 2010, PosterURL: "/posters/im2.jpg" },
+          ],
+        },
+      },
+    },
+  }
+  const wrapped = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(sandbox)
+  new vm.Script(wrapped, { filename: "dist/backend.js" }).runInContext(sandbox)
+  const plugin = sandbox.__pluginExports
+
+  const res = await plugin.actions.resolvePosters({
+    keyword: "钢铁侠",
+    items: [
+      {
+        shareKey: "quark:im_trilogy",
+        title: "钢铁侠[三部合集] (2008-2013) [4K.REMUX]",
+        year: 2013,
+      },
+    ],
+  })
+  assert.equal(res.posters["quark:im_trilogy"].poster, "/posters/im1.jpg")
+  assert.equal(res.posters["quark:im_trilogy"].displayTitle, "钢铁侠")
+  assert.equal(res.posters["quark:im_trilogy"].year, 2008)
 })

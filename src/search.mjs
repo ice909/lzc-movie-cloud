@@ -408,7 +408,7 @@ export async function searchTelegramChannels(keyword, channels = DEFAULT_TG_CHAN
 
   const results = []
   const seen = new Set()
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + 3500
   let totalOk = 0
   let totalFail = 0
   let lastErrMsg = ""
@@ -553,67 +553,6 @@ export function parseWpysHtml(html) {
   return out
 }
 
-function buildAipanSearchRequest(keyword, timeoutMs = 2600) {
-  return {
-    url: `https://www.aipan.me/api/movies/search?q=${encodeURIComponent(keyword)}`,
-    method: "GET",
-    timeoutMs,
-    headers: {
-      "User-Agent": SEARCH_UA,
-      Referer: "https://www.aipan.me/",
-      Origin: "https://www.aipan.me",
-      Accept: "application/json",
-    },
-  }
-}
-
-function selectAipanMovieIds(payload, keyword) {
-  const movies = Array.isArray(payload?.movies) ? payload.movies : []
-  const kw = String(keyword || "").trim().toLowerCase()
-  const out = []
-  for (const mv of movies) {
-    const id = String(mv?.id || "").trim()
-    if (!id) continue
-    if (Array.isArray(mv.panKinds) && !mv.panKinds.some((k) => ["quark", "115", "guangya"].includes(String(k || "").toLowerCase()))) {
-      continue
-    }
-    const title = String(mv.title || "").trim().toLowerCase()
-    const sub = String(mv.subtitle || "").trim().toLowerCase()
-    if (!kw || title.includes(kw) || sub.includes(kw) || movies.length <= 2) {
-      out.push(id)
-      if (out.length >= 2) break
-    }
-  }
-  return out
-}
-
-function parseAipanDetailPayload(detail) {
-  const movie = detail?.movie || detail || {}
-  const links = Array.isArray(movie?.panLinks)
-    ? movie.panLinks
-    : Array.isArray(detail?.panLinks)
-      ? detail.panLinks
-      : []
-  const baseTitle = decodeHtmlText(movie?.title || "")
-  const out = []
-  const seen = new Set()
-  for (const row of links) {
-    const rawTitle = decodeHtmlText(row?.title || row?.name || baseTitle)
-    const hit = buildSearchHit({
-      rawLink: row?.url || row?.link || "",
-      title: rawTitle || baseTitle,
-      password: row?.pwd || row?.password || row?.code || "",
-      channel: "爱盼",
-      datetime: String(row?.updatedAt || row?.updateTime || ""),
-      detailText: `${rawTitle}\n${baseTitle}\n${row?.size || ""}\n${row?.desc || ""}`,
-    })
-    if (hit && !seen.has(hit.shareKey)) {
-      seen.add(hit.shareKey)
-      out.push(hit)
-    }
-  }
-  return out
-}
 
 function parseMelostPayload(payload, pageNum) {
   const rows = Array.isArray(payload?.data?.list) ? payload.data.list : []
@@ -866,7 +805,7 @@ export async function searchCloudResources({
   let failures = 0
   let tgCooldownSkipped = false
   const nextCursor = { melost: false, tgBefore: Object.create(null) }
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + 3500
 
   const collect = (list) => {
     for (const rawItem of list || []) {
@@ -901,17 +840,16 @@ export async function searchCloudResources({
     }
   }
 
-  // Wave 1: combine PanSou + Melost + wpys.cc + aipan.me + top Telegram channels in one concurrent batch (<= 8).
+  // Wave 1: combine PanSou + Melost + wpys.cc + top Telegram channels in one concurrent batch (<= 8).
   const wave1Entries = []
   if (usePansou) {
-    wave1Entries.push({ kind: "pansou", req: buildPansouRequest(pansouUrl, q, 3800) })
+    wave1Entries.push({ kind: "pansou", req: buildPansouRequest(pansouUrl, q, 2800) })
   }
   if (useMelost) {
-    wave1Entries.push({ kind: "melost", req: buildMelostRequest(q, pageNum, 3500) })
+    wave1Entries.push({ kind: "melost", req: buildMelostRequest(q, pageNum, 2500) })
   }
   if (useSupplements) {
-    wave1Entries.push({ kind: "wpys", req: buildWpysRequest(q, 2600) })
-    wave1Entries.push({ kind: "aipan", req: buildAipanSearchRequest(q, 2600) })
+    wave1Entries.push({ kind: "wpys", req: buildWpysRequest(q, 1800) })
   }
   const tgWave1Count = Math.max(0, MAX_BATCH_REQUESTS - wave1Entries.length)
   const tgWave1 = tgChannels.slice(0, tgWave1Count)
@@ -919,7 +857,7 @@ export async function searchCloudResources({
     wave1Entries.push({
       kind: "tg",
       channel: ch,
-      req: buildTelegramChannelRequest(ch, q, pageNum, tgBeforeIn, 3200),
+      req: buildTelegramChannelRequest(ch, q, pageNum, tgBeforeIn, 2000),
     })
   }
 
@@ -927,7 +865,6 @@ export async function searchCloudResources({
   let tgTotalFail = 0
   let tgLastErr = ""
   let tgTripped = false
-  let aipanDetailIds = []
 
   const processTgResponse = async (channel, res) => {
     if (!res || !res.ok) {
@@ -1010,15 +947,6 @@ export async function searchCloudResources({
             // supplement source is best-effort
           }
         }
-      } else if (entry.kind === "aipan") {
-        if (res && res.ok) {
-          try {
-            const data = typeof res.json === "function" ? await res.json() : JSON.parse(res.body || "null")
-            aipanDetailIds = selectAipanMovieIds(data, q)
-          } catch {
-            // supplement source is best-effort
-          }
-        }
       } else if (entry.kind === "tg") {
         const outcome = await processTgResponse(entry.channel, res)
         if (outcome.ok) tgWave1Ok += 1
@@ -1033,39 +961,6 @@ export async function searchCloudResources({
         keyword: q,
         error: tgLastErr || "network unreachable",
       })
-    }
-  }
-
-  // Wave 2: fetch aipan detail pages (<= 2) + remaining TG channels if needed and time budget remains.
-  if (aipanDetailIds.length > 0 && deadline - Date.now() >= 900) {
-    try {
-      const detailResps = await host.fetch(
-        aipanDetailIds.map((id) => ({
-          url: `https://www.aipan.me/api/movies/${encodeURIComponent(id)}`,
-          method: "GET",
-          timeoutMs: 2200,
-          headers: {
-            "User-Agent": SEARCH_UA,
-            Referer: "https://www.aipan.me/",
-            Accept: "application/json",
-          },
-        }))
-      )
-      for (const dRes of detailResps || []) {
-        if (!dRes || !dRes.ok) continue
-        try {
-          const detail = typeof dRes.json === "function" ? await dRes.json() : JSON.parse(dRes.body || "null")
-          const aHits = parseAipanDetailPayload(detail)
-          if (aHits.length > 0) {
-            collect(aHits)
-            successes += 1
-          }
-        } catch {
-          // ignore
-        }
-      }
-    } catch {
-      // best-effort supplement
     }
   }
 

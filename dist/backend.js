@@ -3227,64 +3227,6 @@ function parseWpysHtml(html) {
   }
   return out;
 }
-function buildAipanSearchRequest(keyword, timeoutMs = 2600) {
-  return {
-    url: `https://www.aipan.me/api/movies/search?q=${encodeURIComponent(keyword)}`,
-    method: "GET",
-    timeoutMs,
-    headers: {
-      "User-Agent": SEARCH_UA,
-      Referer: "https://www.aipan.me/",
-      Origin: "https://www.aipan.me",
-      Accept: "application/json"
-    }
-  };
-}
-function selectAipanMovieIds(payload, keyword) {
-  const movies = Array.isArray(payload?.movies) ? payload.movies : [];
-  const kw = String(keyword || "").trim().toLowerCase();
-  const out = [];
-  for (const mv of movies) {
-    const id = String(mv?.id || "").trim();
-    if (!id) continue;
-    if (Array.isArray(mv.panKinds) && !mv.panKinds.some((k) => ["quark", "115", "guangya"].includes(String(k || "").toLowerCase()))) {
-      continue;
-    }
-    const title = String(mv.title || "").trim().toLowerCase();
-    const sub = String(mv.subtitle || "").trim().toLowerCase();
-    if (!kw || title.includes(kw) || sub.includes(kw) || movies.length <= 2) {
-      out.push(id);
-      if (out.length >= 2) break;
-    }
-  }
-  return out;
-}
-function parseAipanDetailPayload(detail) {
-  const movie = detail?.movie || detail || {};
-  const links = Array.isArray(movie?.panLinks) ? movie.panLinks : Array.isArray(detail?.panLinks) ? detail.panLinks : [];
-  const baseTitle = decodeHtmlText(movie?.title || "");
-  const out = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const row of links) {
-    const rawTitle = decodeHtmlText(row?.title || row?.name || baseTitle);
-    const hit = buildSearchHit({
-      rawLink: row?.url || row?.link || "",
-      title: rawTitle || baseTitle,
-      password: row?.pwd || row?.password || row?.code || "",
-      channel: "爱盼",
-      datetime: String(row?.updatedAt || row?.updateTime || ""),
-      detailText: `${rawTitle}
-${baseTitle}
-${row?.size || ""}
-${row?.desc || ""}`
-    });
-    if (hit && !seen.has(hit.shareKey)) {
-      seen.add(hit.shareKey);
-      out.push(hit);
-    }
-  }
-  return out;
-}
 function parseMelostPayload(payload, pageNum) {
   const rows = Array.isArray(payload?.data?.list) ? payload.data.list : [];
   const items = [];
@@ -3455,7 +3397,7 @@ async function searchCloudResources({
   let failures = 0;
   let tgCooldownSkipped = false;
   const nextCursor = { melost: false, tgBefore: /* @__PURE__ */ Object.create(null) };
-  const deadline = Date.now() + 5e3;
+  const deadline = Date.now() + 3500;
   const collect = (list) => {
     for (const rawItem of list || []) {
       if (!rawItem || !rawItem.shareKey) continue;
@@ -3487,14 +3429,13 @@ async function searchCloudResources({
   }
   const wave1Entries = [];
   if (usePansou) {
-    wave1Entries.push({ kind: "pansou", req: buildPansouRequest(pansouUrl, q, 3800) });
+    wave1Entries.push({ kind: "pansou", req: buildPansouRequest(pansouUrl, q, 2800) });
   }
   if (useMelost) {
-    wave1Entries.push({ kind: "melost", req: buildMelostRequest(q, pageNum, 3500) });
+    wave1Entries.push({ kind: "melost", req: buildMelostRequest(q, pageNum, 2500) });
   }
   if (useSupplements) {
-    wave1Entries.push({ kind: "wpys", req: buildWpysRequest(q, 2600) });
-    wave1Entries.push({ kind: "aipan", req: buildAipanSearchRequest(q, 2600) });
+    wave1Entries.push({ kind: "wpys", req: buildWpysRequest(q, 1800) });
   }
   const tgWave1Count = Math.max(0, MAX_BATCH_REQUESTS - wave1Entries.length);
   const tgWave1 = tgChannels.slice(0, tgWave1Count);
@@ -3502,14 +3443,13 @@ async function searchCloudResources({
     wave1Entries.push({
       kind: "tg",
       channel: ch,
-      req: buildTelegramChannelRequest(ch, q, pageNum, tgBeforeIn, 3200)
+      req: buildTelegramChannelRequest(ch, q, pageNum, tgBeforeIn, 2e3)
     });
   }
   let tgTotalOk = 0;
   let tgTotalFail = 0;
   let tgLastErr = "";
   let tgTripped = false;
-  let aipanDetailIds = [];
   const processTgResponse = async (channel, res) => {
     if (!res || !res.ok) {
       tgTotalFail += 1;
@@ -3585,14 +3525,6 @@ async function searchCloudResources({
           } catch {
           }
         }
-      } else if (entry.kind === "aipan") {
-        if (res && res.ok) {
-          try {
-            const data = typeof res.json === "function" ? await res.json() : JSON.parse(res.body || "null");
-            aipanDetailIds = selectAipanMovieIds(data, q);
-          } catch {
-          }
-        }
       } else if (entry.kind === "tg") {
         const outcome = await processTgResponse(entry.channel, res);
         if (outcome.ok) tgWave1Ok += 1;
@@ -3606,35 +3538,6 @@ async function searchCloudResources({
         keyword: q,
         error: tgLastErr || "network unreachable"
       });
-    }
-  }
-  if (aipanDetailIds.length > 0 && deadline - Date.now() >= 900) {
-    try {
-      const detailResps = await host.fetch(
-        aipanDetailIds.map((id) => ({
-          url: `https://www.aipan.me/api/movies/${encodeURIComponent(id)}`,
-          method: "GET",
-          timeoutMs: 2200,
-          headers: {
-            "User-Agent": SEARCH_UA,
-            Referer: "https://www.aipan.me/",
-            Accept: "application/json"
-          }
-        }))
-      );
-      for (const dRes of detailResps || []) {
-        if (!dRes || !dRes.ok) continue;
-        try {
-          const detail = typeof dRes.json === "function" ? await dRes.json() : JSON.parse(dRes.body || "null");
-          const aHits = parseAipanDetailPayload(detail);
-          if (aHits.length > 0) {
-            collect(aHits);
-            successes += 1;
-          }
-        } catch {
-        }
-      }
-    } catch {
     }
   }
   const remainingTg = !tgTripped && allByKey.size < EARLY_STOP_HIT_COUNT ? tgChannels.slice(tgWave1.length) : [];
@@ -4374,7 +4277,16 @@ function candidateYear(c) {
   }
   return 0;
 }
-function pickBestTmdbCandidate(candidates, wantYear, rawTitle) {
+function normalizeMatchTitle(s) {
+  return normalizeTitleSymbols(String(s || "")).replace(/[^\p{L}\p{N}]+/gu, "").trim().toLowerCase();
+}
+function isExactTitleCandidate(c, normQuery) {
+  if (!normQuery) return false;
+  const t = normalizeMatchTitle(c?.Title || c?.title || "");
+  const ot = normalizeMatchTitle(c?.OriginalTitle || c?.originalTitle || "");
+  return t && t === normQuery || ot && ot === normQuery;
+}
+function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") {
   const wantsBonus = isBonusOrAdFile(rawTitle);
   const filtered = candidates.filter((c) => {
     if (wantsBonus) return true;
@@ -4383,14 +4295,32 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle) {
     return !isBonusOrAdFile(t) && !isBonusOrAdFile(ot);
   });
   if (filtered.length === 0) return null;
+  const normQuery = normalizeMatchTitle(queryTitle);
   if (wantYear > 0) {
+    if (normQuery) {
+      const exactTitleAndYear = filtered.find(
+        (c) => candidateYear(c) === wantYear && isExactTitleCandidate(c, normQuery)
+      );
+      if (exactTitleAndYear) return exactTitleAndYear;
+    }
     const exact = filtered.find((c) => candidateYear(c) === wantYear);
     if (exact) return exact;
+    if (normQuery) {
+      const exactTitleNearYear = filtered.find((c) => {
+        const y = candidateYear(c);
+        return y > 0 && Math.abs(y - wantYear) <= 1 && isExactTitleCandidate(c, normQuery);
+      });
+      if (exactTitleNearYear) return exactTitleNearYear;
+    }
     const near = filtered.find((c) => {
       const y = candidateYear(c);
       return y > 0 && Math.abs(y - wantYear) <= 1;
     });
     if (near) return near;
+  }
+  if (normQuery) {
+    const exactTitle = filtered.find((c) => isExactTitleCandidate(c, normQuery));
+    if (exactTitle) return exactTitle;
   }
   return filtered[0];
 }
@@ -4430,7 +4360,7 @@ function resolveTmdbMetadata({ rawTitle, year = 0, kind = "movie", fallbackTitle
           const ck = String(c?.Kind || c?.mediaType || "").toLowerCase();
           return !ck || ck === kind;
         });
-        const picked = pickBestTmdbCandidate(sameKind, y, rawTitle);
+        const picked = pickBestTmdbCandidate(sameKind, y, rawTitle, q);
         if (!picked) continue;
         return {
           title: String(picked.Title || picked.title || picked.OriginalTitle || q),
@@ -4719,15 +4649,31 @@ function extractPosterQueryVariants(rawTitle, fallbackTitle = "") {
   }
   return { variants, year: Number(cleaned.year) || 0 };
 }
+var RE_MULTI_MOVIE_COLLECTION = /(?:合集|部曲|\d+\s*[-~至]\s*\d+\s*部)/i;
+function posterCacheKey(title, year = 0) {
+  const norm = String(title || "").trim().toLowerCase();
+  return year > 0 ? `cloud:poster:v2:${norm}:${year}` : `cloud:poster:v2:${norm}`;
+}
+function readPosterCache(title, year = 0) {
+  if (year > 0) {
+    const exact = readCacheJson(posterCacheKey(title, year));
+    if (exact && typeof exact === "object" && exact.poster) return exact;
+  }
+  const generic = readCacheJson(posterCacheKey(title, 0));
+  if (generic && typeof generic === "object" && generic.poster) {
+    if (!year || !generic.year || Number(generic.year) === Number(year)) return generic;
+  }
+  return null;
+}
 function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
   const { variants, year: parsedYear } = extractPosterQueryVariants(rawTitle, fallbackTitle);
-  const wantYear = Number(year || parsedYear) || 0;
+  const isCollection = RE_MULTI_MOVIE_COLLECTION.test(String(rawTitle || ""));
+  const wantYear = isCollection ? 0 : Number(year || parsedYear) || 0;
   const primaryTitle = variants[0] || "";
   if (!primaryTitle) return { poster: "", displayTitle: "", year: wantYear };
   for (const queryTitle of variants) {
-    const normKey = queryTitle.toLowerCase();
-    const cached = readCacheJson(`cloud:poster:${normKey}`);
-    if (cached && typeof cached === "object" && cached.poster) {
+    const cached = readPosterCache(queryTitle, wantYear);
+    if (cached) {
       return {
         poster: String(cached.poster || ""),
         displayTitle: String(cached.displayTitle || queryTitle),
@@ -4738,19 +4684,30 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
   let poster = "";
   let displayTitle = primaryTitle;
   let resolvedYear = wantYear;
+  const primaryHasHan = containsHan(primaryTitle);
+  const normPrimary = normalizeMatchTitle(primaryTitle);
   if (typeof host.ext?.media?.resolveMetadata === "function") {
     for (const queryTitle of variants) {
       try {
         const candidates = host.ext.media.resolveMetadata({ title: queryTitle, year: wantYear || void 0 }) || [];
-        const best = pickBestTmdbCandidate(candidates, wantYear, rawTitle || queryTitle);
+        const best = pickBestTmdbCandidate(candidates, wantYear, rawTitle || queryTitle, queryTitle);
         if (best) {
           const bestPoster = String(best.PosterURL || best.posterUrl || best.poster || "");
           if (bestPoster) {
             poster = bestPoster;
-            if (best.Title || best.title) displayTitle = String(best.Title || best.title);
+            const candidateTitle = String(best.Title || best.title || "");
+            if (candidateTitle) {
+              if (!primaryHasHan || normalizeMatchTitle(candidateTitle) === normPrimary) {
+                displayTitle = candidateTitle;
+              }
+            }
             const bestYear = candidateYear(best);
             if (bestYear) resolvedYear = bestYear;
-            writeCacheJson(`cloud:poster:${queryTitle.toLowerCase()}`, { poster, displayTitle, year: resolvedYear }, POSTER_CACHE_TTL_SEC);
+            const cachedPayload = { poster, displayTitle, year: resolvedYear };
+            writeCacheJson(posterCacheKey(queryTitle, wantYear), cachedPayload, POSTER_CACHE_TTL_SEC);
+            if (wantYear > 0 && !readPosterCache(queryTitle, 0)) {
+              writeCacheJson(posterCacheKey(queryTitle, 0), cachedPayload, POSTER_CACHE_TTL_SEC);
+            }
             break;
           }
         }
@@ -4759,7 +4716,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
     }
   }
   const entry = { poster, displayTitle, year: resolvedYear };
-  writeCacheJson(`cloud:poster:${primaryTitle.toLowerCase()}`, entry, poster ? POSTER_CACHE_TTL_SEC : 3600);
+  writeCacheJson(posterCacheKey(primaryTitle, wantYear), entry, poster ? POSTER_CACHE_TTL_SEC : 3600);
   return entry;
 }
 function enrichItemsFromPosterCacheOnly(items, fallbackKeyword = "") {
@@ -4767,24 +4724,26 @@ function enrichItemsFromPosterCacheOnly(items, fallbackKeyword = "") {
   const memo = /* @__PURE__ */ new Map();
   return items.map((item) => {
     const rawTitle = String(item?.title || "").trim();
-    const { variants, year: keyYear } = extractPosterQueryVariants(rawTitle, fallbackKeyword);
+    const isCollection = RE_MULTI_MOVIE_COLLECTION.test(rawTitle);
+    const { variants, year: parsedYear } = extractPosterQueryVariants(rawTitle, fallbackKeyword);
+    const keyYear = isCollection ? 0 : Number(item?.year || parsedYear) || 0;
     const primaryTitle = variants[0] || rawTitle;
-    const primaryKey = primaryTitle.toLowerCase();
+    const memoKey = `${primaryTitle.toLowerCase()}|${keyYear}`;
     let meta = null;
     for (const v of variants) {
-      const hit = memo.get(v.toLowerCase());
+      const hit = memo.get(`${v.toLowerCase()}|${keyYear}`);
       if (hit && hit.poster) {
         meta = hit;
         break;
       }
     }
     if (!meta) {
-      meta = memo.get(primaryKey) || null;
+      meta = memo.get(memoKey) || null;
     }
     if (!meta) {
       for (const v of variants) {
-        const cached = readCacheJson(`cloud:poster:${v.toLowerCase()}`);
-        if (cached && typeof cached === "object" && cached.poster) {
+        const cached = readPosterCache(v, keyYear);
+        if (cached) {
           meta = {
             poster: String(cached.poster || ""),
             displayTitle: String(cached.displayTitle || v),
@@ -4796,16 +4755,16 @@ function enrichItemsFromPosterCacheOnly(items, fallbackKeyword = "") {
       if (!meta) {
         meta = { poster: "", displayTitle: primaryTitle, year: keyYear };
       }
-      memo.set(primaryKey, meta);
+      memo.set(memoKey, meta);
       if (meta.poster && meta.displayTitle) {
-        memo.set(meta.displayTitle.toLowerCase(), meta);
+        memo.set(`${meta.displayTitle.toLowerCase()}|${keyYear}`, meta);
       }
     }
     return {
       ...item,
       poster: String(item.poster || meta.poster || ""),
-      displayTitle: String(item.displayTitle || meta.displayTitle || primaryTitle),
-      year: Number(item.year || meta.year || 0) || 0
+      displayTitle: String((meta.poster ? meta.displayTitle : "") || item.displayTitle || meta.displayTitle || primaryTitle),
+      year: Number((isCollection ? meta.year : item.year || meta.year) || 0) || 0
     };
   });
 }
@@ -4816,24 +4775,26 @@ function enrichItemsWithPosters(items, fallbackKeyword = "") {
   const posterDeadline = Date.now() + 4500;
   return items.map((item) => {
     const rawTitle = String(item?.title || "").trim();
-    const { variants, year: keyYear } = extractPosterQueryVariants(rawTitle, fallbackKeyword);
+    const isCollection = RE_MULTI_MOVIE_COLLECTION.test(rawTitle);
+    const { variants, year: parsedYear } = extractPosterQueryVariants(rawTitle, fallbackKeyword);
+    const keyYear = isCollection ? 0 : Number(item?.year || parsedYear) || 0;
     const primaryTitle = variants[0] || rawTitle;
-    const primaryKey = primaryTitle.toLowerCase();
+    const memoKey = `${primaryTitle.toLowerCase()}|${keyYear}`;
     let meta = null;
     for (const v of variants) {
-      const hit = memo.get(v.toLowerCase());
+      const hit = memo.get(`${v.toLowerCase()}|${keyYear}`);
       if (hit && hit.poster) {
         meta = hit;
         break;
       }
     }
     if (!meta) {
-      meta = memo.get(primaryKey) || null;
+      meta = memo.get(memoKey) || null;
     }
     if (!meta) {
       for (const v of variants) {
-        const cached = readCacheJson(`cloud:poster:${v.toLowerCase()}`);
-        if (cached && typeof cached === "object" && cached.poster) {
+        const cached = readPosterCache(v, keyYear);
+        if (cached) {
           meta = {
             poster: String(cached.poster || ""),
             displayTitle: String(cached.displayTitle || v),
@@ -4842,23 +4803,23 @@ function enrichItemsWithPosters(items, fallbackKeyword = "") {
           break;
         }
       }
-      if (!meta && lookupBudget > 0 && primaryKey && Date.now() < posterDeadline) {
+      if (!meta && lookupBudget > 0 && primaryTitle && Date.now() < posterDeadline) {
         lookupBudget -= 1;
         meta = resolvePosterMetaForTitle(rawTitle, keyYear, fallbackKeyword);
       }
       if (!meta) {
         meta = { poster: "", displayTitle: primaryTitle, year: keyYear };
       }
-      memo.set(primaryKey, meta);
+      memo.set(memoKey, meta);
       if (meta.poster && meta.displayTitle) {
-        memo.set(meta.displayTitle.toLowerCase(), meta);
+        memo.set(`${meta.displayTitle.toLowerCase()}|${keyYear}`, meta);
       }
     }
     return {
       ...item,
       poster: String(item.poster || meta.poster || ""),
-      displayTitle: String(item.displayTitle || meta.displayTitle || primaryTitle),
-      year: Number(item.year || meta.year || 0) || 0
+      displayTitle: String((meta.poster ? meta.displayTitle : "") || item.displayTitle || meta.displayTitle || primaryTitle),
+      year: Number((isCollection ? meta.year : item.year || meta.year) || 0) || 0
     };
   });
 }
@@ -5117,20 +5078,7 @@ var backend_default = {
           cursor,
           isDeadLink: isShareDeadLink
         });
-        let freshItems = Array.isArray(fresh.items) ? fresh.items : [];
-        if (page === 1 && freshItems.length > 0) {
-          freshItems = await verifySearchHits(freshItems, {
-            getCache: readCacheJson,
-            putCache: writeCacheJson,
-            onDeadLink: markShareDeadLink,
-            accounts: {
-              quark: getProviderAccount("quark"),
-              guangya: getProviderAccount("guangya")
-            },
-            maxVerify: 8,
-            timeoutMs: 2200
-          });
-        }
+        const freshItems = Array.isArray(fresh.items) ? fresh.items : [];
         baseResult = {
           items: freshItems,
           hasMore: Boolean(fresh.hasMore),
@@ -5174,6 +5122,32 @@ var backend_default = {
         activeJobs,
         ...effectiveKeyword !== rawKeyword ? { resolvedKeyword: effectiveKeyword } : {}
       };
+    },
+    async verifyHits(payload) {
+      const rawItems = Array.isArray(payload?.items) ? payload.items.slice(0, 8) : [];
+      if (rawItems.length === 0) return { alive: [], dead: [] };
+      const inputKeys = new Set(rawItems.map((it) => String(it?.shareKey || "").trim()).filter(Boolean));
+      const verified = await verifySearchHits(rawItems, {
+        getCache: readCacheJson,
+        putCache: writeCacheJson,
+        onDeadLink: markShareDeadLink,
+        accounts: {
+          quark: getProviderAccount("quark"),
+          guangya: getProviderAccount("guangya")
+        },
+        maxVerify: 8,
+        timeoutMs: 2200
+      });
+      const survivingKeys = /* @__PURE__ */ new Set();
+      const alive = [];
+      for (const item of verified) {
+        const key = String(item?.shareKey || "").trim();
+        if (!key) continue;
+        survivingKeys.add(key);
+        if (item.verified) alive.push(key);
+      }
+      const dead = [...inputKeys].filter((k) => !survivingKeys.has(k));
+      return { alive, dead };
     },
     async resolvePosters(payload) {
       const rawItems = Array.isArray(payload?.items) ? payload.items.slice(0, MAX_POSTER_LOOKUPS_PER_SEARCH) : [];

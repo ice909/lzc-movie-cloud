@@ -430,3 +430,245 @@ test("disk reconciliation prunes host-deleted zombies, protects re-transferred f
   assert.deepEqual([...fsTree.keys()].sort(), ["云盘影视/Mine/Mine.strm", "云盘影视/Other/Other.strm", "别处/Keep.strm"].sort())
   assert.equal([...kvUser.keys()].some((k) => k.startsWith("transferred:item:")), false)
 })
+
+test("previewTransform aggregates by (title + drive), shares posters across drives, interleaves 3 sources round-robin, and samples resolvePosters evenly", async () => {
+  const uiBundle = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
+  const uiNoImport = uiBundle
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']vue["'];?\s*/m, "")
+    .replace(/\bexport\s*\{[^}]*\};?\s*$/m, "")
+    .replace(/^export\s+default\s+register;?\s*$/m, "")
+    .replace(/^export\s+function\s+register\b/m, "function register")
+
+  const uiSandbox = {
+    DOMException: globalThis.DOMException,
+    Set,
+    Map,
+    clearTimeout,
+    setTimeout,
+    clearInterval,
+    setInterval,
+    Teleport: "Teleport",
+    computed: (fn) => ({ get value() { return fn() } }),
+    defineComponent: (def) => def,
+    h: (type, props, children) => ({ type, props, children }),
+    nextTick: async (cb) => { if (typeof cb === "function") cb() },
+    onBeforeUnmount: () => {},
+    onMounted: () => {},
+    reactive: (obj) => obj,
+    ref: (v) => ({ value: v }),
+    watch: (_src, cb, opts) => { if (opts?.immediate) cb() },
+  }
+  vm.createContext(uiSandbox)
+  const regFn = new vm.Script(`${uiNoImport}\nregister;`, { filename: "dist/ui.mjs" }).runInContext(uiSandbox)
+
+  let mockSearchResponse = null
+  const resolvePostersBatches = []
+  let mockPostersMap = {}
+
+  const uiReg = regFn({
+    ui: {
+      components: {
+        PosterCard: { name: "PosterCard" },
+        Button: { name: "Button" },
+        Tabs: { name: "Tabs" },
+        Textarea: { name: "Textarea" },
+        Loading: { name: "Loading" },
+        Tag: { name: "Tag" },
+      },
+      openDialog: () => ({ close() {} }),
+      toast: { info() {}, success() {}, error() {}, warning() {} },
+    },
+    plugin: {
+      invoke: async (actionName, payload) => {
+        if (actionName === "search") return mockSearchResponse
+        if (actionName === "resolvePosters") {
+          resolvePostersBatches.push(payload.items)
+          const posters = {}
+          for (const it of payload.items) {
+            if (mockPostersMap[it.shareKey]) {
+              posters[it.shareKey] = mockPostersMap[it.shareKey]
+            }
+          }
+          return { posters }
+        }
+        return {}
+      },
+    },
+    navigation: {
+      openMediaDetail: async () => {},
+      openPluginSettings: async () => {},
+    },
+  })
+
+  const searchSec = uiReg.searchSections[0]
+
+  // Case 1: Single movie across 3 drives -> 3 cards (1 per drive), cross-drive poster/year sharing, logged-in drive prioritized first
+  mockSearchResponse = {
+    items: [
+      {
+        shareKey: "quark:q1",
+        shareId: "q1",
+        title: "沙丘2 (2024) 4K REMUX 32GB",
+        displayTitle: "沙丘2",
+        poster: "/posters/dune2.jpg",
+        year: 2024,
+        driveType: "quark",
+        tags: ["4K", "REMUX"],
+      },
+      {
+        shareKey: "quark:q2",
+        shareId: "q2",
+        title: "沙丘2 (2024) 1080P 8GB",
+        displayTitle: "沙丘2",
+        poster: "",
+        year: 0,
+        driveType: "quark",
+        tags: ["1080P"],
+      },
+      {
+        shareKey: "115:s1",
+        shareId: "s1",
+        title: "【115】沙丘2 [2160P 杜比视界]",
+        displayTitle: "",
+        poster: "",
+        year: 0,
+        driveType: "115",
+        tags: ["4K", "杜比视界"],
+      },
+      {
+        shareKey: "115:s2",
+        shareId: "s2",
+        title: "沙丘2 1080P 中字",
+        displayTitle: "",
+        poster: "",
+        year: 0,
+        driveType: "115",
+        tags: ["1080P"],
+      },
+      {
+        shareKey: "guangya:g1",
+        shareId: "g1",
+        title: "沙丘2 (2024) 4K 高码",
+        displayTitle: "",
+        poster: "",
+        year: 0,
+        driveType: "guangya",
+        tags: ["4K"],
+      },
+    ],
+    driveCounts: { all: 5, quark: 2, "115": 2, guangya: 1 },
+    accounts: [
+      { provider: "quark", loggedIn: false },
+      { provider: "115", loggedIn: true, nickname: "115VIP" },
+      { provider: "guangya", loggedIn: false },
+    ],
+    activeJobs: [],
+  }
+
+  const res1 = await searchSec.search({
+    keyword: "沙丘2",
+    page: 1,
+    pageSize: 24,
+    filters: { driveType: "all" },
+    sort: "default",
+  })
+  const cards1 = searchSec.previewTransform(res1.items)
+  assert.equal(cards1.length, 3)
+  assert.deepEqual(
+    [...cards1].map((c) => c.driveType),
+    ["115", "quark", "guangya"]
+  )
+  for (const card of cards1) {
+    assert.equal(card.poster, "/posters/dune2.jpg")
+    assert.equal(card.year, 2024)
+    assert.equal(card.displayTitle, "沙丘2")
+  }
+  const card115 = cards1.find((c) => c.driveType === "115")
+  assert.equal(card115.sourceCount, 2)
+  assert.equal(card115.fallbacks.length, 1)
+  assert.equal(card115.fallbacks[0].shareKey, "115:s2")
+
+  // Case 2: Top 15 results dominated by Quark + tail results from 115 and Guangya (no initial posters)
+  // Verify queuePosterEnrichment samples all 3 drives evenly and round-robin places all 3 drives in top 3 slots
+  resolvePostersBatches.length = 0
+  const quarkFlood = Array.from({ length: 15 }, (_, i) => ({
+    shareKey: `quark:hp_${i + 1}`,
+    shareId: `hp_${i + 1}`,
+    title: `哈利波特第${(i % 5) + 1}部 4K`,
+    displayTitle: `哈利波特第${(i % 5) + 1}部`,
+    poster: "",
+    year: 2001 + (i % 5),
+    driveType: "quark",
+  }))
+  const tail115 = {
+    shareKey: "115:hp_phoenix",
+    shareId: "hp_phoenix",
+    title: "哈利波特与凤凰社 2160P",
+    displayTitle: "哈利波特与凤凰社",
+    poster: "",
+    year: 2007,
+    driveType: "115",
+  }
+  const tailGuangya = {
+    shareKey: "guangya:hp_prince",
+    shareId: "hp_prince",
+    title: "Harry.Potter.Half.Blood.Prince.2009.1080p",
+    displayTitle: "Harry Potter Half Blood Prince",
+    poster: "",
+    year: 2009,
+    driveType: "guangya",
+  }
+  const siblingUnscraped = {
+    shareKey: "115:hp_prince_dup",
+    shareId: "hp_prince_dup",
+    title: "Harry.Potter.Half.Blood.Prince.2009.2160p",
+    displayTitle: "Harry Potter Half Blood Prince",
+    poster: "",
+    year: 0,
+    driveType: "115",
+  }
+
+  mockPostersMap = {
+    "quark:hp_1": { poster: "/posters/hp1.jpg", displayTitle: "哈利波特第1部", year: 2001 },
+    "quark:hp_2": { poster: "/posters/hp2.jpg", displayTitle: "哈利波特第2部", year: 2002 },
+    "115:hp_phoenix": { poster: "/posters/hp5.jpg", displayTitle: "哈利波特与凤凰社", year: 2007 },
+    "guangya:hp_prince": { poster: "/posters/hp6.jpg", displayTitle: "哈利·波特与混血王子", year: 2009 },
+  }
+  mockSearchResponse = {
+    items: [...quarkFlood, tail115, tailGuangya, siblingUnscraped],
+    driveCounts: { all: 18, quark: 15, "115": 2, guangya: 1 },
+    accounts: [
+      { provider: "quark", loggedIn: false },
+      { provider: "115", loggedIn: false },
+      { provider: "guangya", loggedIn: false },
+    ],
+    activeJobs: [],
+  }
+
+  const res2 = await searchSec.search({
+    keyword: "哈利波特",
+    page: 1,
+    pageSize: 24,
+    filters: { driveType: "all" },
+    sort: "default",
+  })
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(resolvePostersBatches.length, 1)
+  const sampledKeys = resolvePostersBatches[0].map((it) => it.shareKey)
+  assert.ok(sampledKeys.length <= 12)
+  assert.ok(sampledKeys.includes("115:hp_phoenix"), "115 tail item must be sampled despite 15 leading Quark items")
+  assert.ok(sampledKeys.includes("guangya:hp_prince"), "Guangya tail item must be sampled despite 15 leading Quark items")
+
+  const cards2 = searchSec.previewTransform(res2.items)
+  const top3Drives = new Set(cards2.slice(0, 3).map((c) => c.driveType))
+  assert.deepEqual(top3Drives, new Set(["quark", "115", "guangya"]))
+
+  const bridged115 = cards2.find((c) => c.shareKey === "115:hp_prince_dup")
+  assert.ok(bridged115)
+  assert.equal(bridged115.poster, "/posters/hp6.jpg")
+  assert.equal(bridged115.displayTitle, "哈利·波特与混血王子")
+  assert.equal(bridged115.year, 2009)
+
+  uiReg.dispose()
+})

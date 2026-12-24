@@ -11,11 +11,47 @@ function driveShortLabel(driveType) {
   return hit ? hit.short : String(driveType || "网盘")
 }
 
+const MAX_POSTER_ENRICH_BATCH = 12
+
 function shareKeyOf(item) {
   if (item?.shareKey) return String(item.shareKey)
   const drive = String(item?.driveType || "").trim()
   const shareId = String(item?.shareId || item?.link || item?.url || item?.id || "").trim()
   return `${drive}:${shareId}`
+}
+
+function normalizeTitleText(value) {
+  const base = String(value || "")
+    .replace(
+      /[\(\[（【][^)\]）】]*(?:4k|2160p|1080p|720p|hdr|remux|bluray|blu-ray|web-dl|高码|国语|粤语|中字|双语|简繁|杜比|全景声|全集|完结|\d+集|夸克|115|光鸭|网盘|云盘)[^)\]）】]*[\)\]）】]/gi,
+      " "
+    )
+    .replace(/[\(\[（【]\s*(?:19|20)\d{2}\s*[\)\]）】]/g, " ")
+    .replace(/^(?:【(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^】]{0,8}】|\[(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^\]]{0,8}\])\s*/gi, " ")
+    .replace(/^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|动漫|动画|夸克|115|光鸭)\s*[:：丨|｜\-]\s*/i, " ")
+    .replace(
+      /(?:^|[\s._\-·|丨｜/\\])(?:4k|2160p|1080p|720p|uhd|fhd|remux|bluray|blu-ray|web-dl|webrip|hdr10\+?|hdr|dv|dovi|hevc|x265|x264|h\.?265|h\.?264|60fps|120fps|\d+(?:\.\d+)?\s*[tgm]b)\b.*$/i,
+      " "
+    )
+    .replace(
+      /(?:^|[\s._\-·|丨｜/\\])(?:杜比视界|杜比全景声|高码率?|内封简繁|国粤双语|中文字幕|中字|全\s*\d+\s*[集话期]|更新至\s*\d+\s*[集话期]|完结)(?:[\s._\-·|丨｜/\\].*|$)/i,
+      " "
+    )
+  const strippedYear = base
+    .replace(/(?:19|20)\d{2}/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, "")
+    .trim()
+    .toLowerCase()
+  if (strippedYear) return strippedYear
+  return base
+    .replace(/[^\p{L}\p{N}]+/gu, "")
+    .trim()
+    .toLowerCase()
+}
+
+function rawTitleKeyOf(item) {
+  const key = shareKeyOf(item)
+  return normalizeTitleText(item?.displayTitle || item?.cleanTitle || item?.title || "") || key
 }
 
 function jobProgressValue(job) {
@@ -94,19 +130,83 @@ export function register(ctx) {
 
   function queuePosterEnrichment(items, keyword) {
     if (!Array.isArray(items) || items.length === 0) return
-    const batch = []
+
+    const coveredTitles = new Set()
+    const driveBuckets = new Map()
+    for (const d of DRIVE_LIST) {
+      driveBuckets.set(d.key, [])
+    }
+    const seenKeys = new Set()
+
     for (const item of items) {
-      if (batch.length >= 12) break
       const key = shareKeyOf(item)
-      if (!key || item.poster || resolvedPosters[key]?.poster || posterRequestedKeys.has(key)) continue
+      if (!key) continue
+      const titleKey = rawTitleKeyOf(item)
+      if (item.poster || resolvedPosters[key]?.poster) {
+        if (titleKey) coveredTitles.add(titleKey)
+        continue
+      }
+      if (posterRequestedKeys.has(key) || seenKeys.has(key)) continue
+      seenKeys.add(key)
+
+      const driveKey = String(item?.driveType || "other").trim() || "other"
+      if (!driveBuckets.has(driveKey)) {
+        driveBuckets.set(driveKey, [])
+      }
+      driveBuckets.get(driveKey).push({ item, key, driveKey, titleKey })
+    }
+
+    const activeBuckets = [...driveBuckets.entries()]
+      .filter(([, list]) => list.length > 0)
+      .sort(
+        ([dA], [dB]) =>
+          Number(Boolean(accountsState[dB]?.loggedIn)) - Number(Boolean(accountsState[dA]?.loggedIn))
+      )
+      .map(([, list]) => list)
+
+    if (activeBuckets.length === 0) return
+
+    const picked = []
+    const pickedKeys = new Set()
+    const coveredDriveTitles = new Set()
+
+    const runRoundRobinPass = (predicate) => {
+      while (picked.length < MAX_POSTER_ENRICH_BATCH) {
+        let progressed = false
+        for (const bucket of activeBuckets) {
+          if (picked.length >= MAX_POSTER_ENRICH_BATCH) break
+          const cand = bucket.find((entry) => !pickedKeys.has(entry.key) && predicate(entry))
+          if (!cand) continue
+          picked.push(cand)
+          pickedKeys.add(cand.key)
+          if (cand.titleKey) {
+            coveredTitles.add(cand.titleKey)
+            coveredDriveTitles.add(`${cand.driveKey}|${cand.titleKey}`)
+          }
+          progressed = true
+        }
+        if (!progressed) break
+      }
+    }
+
+    // Pass 1: globally uncovered titles, sampled evenly across drives
+    runRoundRobinPass((entry) => !coveredTitles.has(entry.titleKey))
+    // Pass 2: uncovered (drive, title) pairs, sampled evenly across drives
+    runRoundRobinPass((entry) => !coveredDriveTitles.has(`${entry.driveKey}|${entry.titleKey}`))
+    // Pass 3: fill remaining budget evenly across drives
+    runRoundRobinPass(() => true)
+
+    if (picked.length === 0) return
+
+    const batch = picked.map(({ item, key }) => {
       posterRequestedKeys.add(key)
-      batch.push({
+      return {
         shareKey: key,
         title: String(item.title || item.displayTitle || ""),
         year: Number(item.year || 0) || 0,
-      })
-    }
-    if (batch.length === 0) return
+      }
+    })
+
     ctx.plugin
       .invoke("resolvePosters", { keyword: String(keyword || ""), items: batch })
       .then((res) => {
@@ -775,18 +875,6 @@ export function register(ctx) {
     activeAccountDialog = dialogHandle
   }
 
-  function normalizeGroupTitle(item) {
-    const key = shareKeyOf(item)
-    const resolved = resolvedPosters[key]
-    const raw = String(resolved?.displayTitle || item?.displayTitle || item?.title || "")
-      .replace(/[\(\[（【][^)\]）】]*(?:4k|2160p|1080p|hdr|remux|高码|国语|中字|双语|全集|完结|\d+集)[^)\]）】]*[\)\]）】]/gi, "")
-      .replace(/(?:19|20)\d{2}/g, "")
-      .replace(/[^\p{L}\p{N}]+/gu, "")
-      .trim()
-      .toLowerCase()
-    return raw || key
-  }
-
   function hasReadyMediaId(item, state) {
     const id = Number(state?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0)
     return id > 0 && (state?.status === "done" || Boolean(item?.transferred))
@@ -801,56 +889,175 @@ export function register(ctx) {
     return (done ? 10000 : 0) + (loggedIn ? 1000 : 0) + q
   }
 
+  function interleaveCardsByDrive(cards) {
+    if (cards.length <= 1) return cards
+    const queues = new Map()
+    const firstSeenOrder = new Map()
+
+    cards.forEach((card, idx) => {
+      const driveKey = String(card?.driveType || "other").trim() || "other"
+      if (!queues.has(driveKey)) {
+        queues.set(driveKey, [])
+        firstSeenOrder.set(driveKey, idx)
+      }
+      queues.get(driveKey).push(card)
+    })
+
+    if (queues.size <= 1) {
+      const onlyQueue = [...queues.values()][0] || []
+      return [...onlyQueue].sort((a, b) => rankSourceCandidate(b) - rankSourceCandidate(a))
+    }
+
+    const sortedQueues = [...queues.entries()]
+      .map(([driveKey, list]) => ({
+        driveKey,
+        firstIdx: firstSeenOrder.get(driveKey) ?? 0,
+        items: [...list].sort((a, b) => rankSourceCandidate(b) - rankSourceCandidate(a)),
+      }))
+      .sort(
+        (a, b) =>
+          rankSourceCandidate(b.items[0]) - rankSourceCandidate(a.items[0]) ||
+          a.firstIdx - b.firstIdx
+      )
+
+    const result = []
+    let round = 0
+    while (result.length < cards.length) {
+      let addedInRound = false
+      for (const q of sortedQueues) {
+        if (round < q.items.length) {
+          result.push(q.items[round])
+          addedInRound = true
+        }
+      }
+      if (!addedInRound) break
+      round += 1
+    }
+    return result
+  }
+
   function groupPreviewItems(rawItems) {
     if (!Array.isArray(rawItems) || rawItems.length === 0) return []
-    const groups = new Map()
-    for (const item of rawItems) {
-      const gKey = normalizeGroupTitle(item)
-      let bucket = groups.get(gKey)
-      if (!bucket) {
-        bucket = []
-        groups.set(gKey, bucket)
+
+    // Bridge raw title keys to TMDB-resolved canonical title keys so sibling drives
+    // stay in the same title group even if only one drive's share was scraped.
+    const rawToCanonicalKey = new Map()
+    const itemMetaList = rawItems.map((item) => {
+      const sKey = shareKeyOf(item)
+      const resolved = resolvedPosters[sKey]
+      const rawKey = rawTitleKeyOf(item)
+      const resolvedKey = resolved?.displayTitle ? normalizeTitleText(resolved.displayTitle) : ""
+      if (resolvedKey && rawKey && resolvedKey !== rawKey && !rawToCanonicalKey.has(rawKey)) {
+        rawToCanonicalKey.set(rawKey, resolvedKey)
       }
-      bucket.push(item)
+      return { item, rawKey, resolvedKey }
+    })
+
+    const titleGroups = new Map()
+    for (const { item, rawKey, resolvedKey } of itemMetaList) {
+      const tKey = resolvedKey || rawToCanonicalKey.get(rawKey) || rawKey
+      let group = titleGroups.get(tKey)
+      if (!group) {
+        group = { allItems: [], byDrive: new Map() }
+        titleGroups.set(tKey, group)
+      }
+      group.allItems.push(item)
+      const driveKey = String(item?.driveType || "other").trim() || "other"
+      let driveBucket = group.byDrive.get(driveKey)
+      if (!driveBucket) {
+        driveBucket = []
+        group.byDrive.set(driveKey, driveBucket)
+      }
+      driveBucket.push(item)
     }
+
     const aggregated = []
-    for (const bucket of groups.values()) {
-      const sorted = [...bucket].sort((a, b) => rankSourceCandidate(b) - rankSourceCandidate(a))
-      const primary = sorted[0]
-      const fallbacks = sorted.slice(1, 6)
-      // Pick the first available poster/year across sources in this group
-      let groupPoster = primary.poster || resolvedPosters[shareKeyOf(primary)]?.poster || ""
-      let groupYear = primary.year || resolvedPosters[shareKeyOf(primary)]?.year || 0
-      if (!groupPoster) {
-        for (const cand of sorted) {
-          const p = cand.poster || resolvedPosters[shareKeyOf(cand)]?.poster || ""
-          if (p) {
-            groupPoster = p
-            break
+    for (const group of titleGroups.values()) {
+      const allSorted = [...group.allItems].sort(
+        (a, b) => rankSourceCandidate(b) - rankSourceCandidate(a)
+      )
+      let sharedPoster = ""
+      let sharedYear = 0
+      let sharedDisplayTitle = ""
+      for (const cand of allSorted) {
+        const cKey = shareKeyOf(cand)
+        const cResolved = resolvedPosters[cKey]
+        const p = cand.poster || cResolved?.poster || ""
+        const y = cand.year || cResolved?.year || 0
+        if (!sharedPoster && p) {
+          sharedPoster = p
+          sharedDisplayTitle = String(cResolved?.displayTitle || cand.displayTitle || "")
+        }
+        if (!sharedDisplayTitle && cResolved?.displayTitle) {
+          sharedDisplayTitle = String(cResolved.displayTitle)
+        }
+        if (!sharedYear && y) {
+          sharedYear = y
+        }
+        if (sharedPoster && sharedYear && sharedDisplayTitle) break
+      }
+
+      for (const driveBucket of group.byDrive.values()) {
+        const sorted = [...driveBucket].sort(
+          (a, b) => rankSourceCandidate(b) - rankSourceCandidate(a)
+        )
+        const primary = sorted[0]
+        const primaryKey = shareKeyOf(primary)
+        const primaryResolved = resolvedPosters[primaryKey]
+        const fallbacks = sorted.slice(1, 6)
+
+        let cardPoster = primary.poster || primaryResolved?.poster || ""
+        let cardPosterTitle = cardPoster
+          ? String(primaryResolved?.displayTitle || primary.displayTitle || "")
+          : ""
+        let cardYear = primary.year || primaryResolved?.year || 0
+        if (!cardPoster) {
+          for (const cand of sorted) {
+            const cResolved = resolvedPosters[shareKeyOf(cand)]
+            const p = cand.poster || cResolved?.poster || ""
+            if (p) {
+              cardPoster = p
+              cardPosterTitle = String(cResolved?.displayTitle || cand.displayTitle || "")
+              break
+            }
           }
         }
-      }
-      if (!groupYear) {
-        for (const cand of sorted) {
-          const y = cand.year || resolvedPosters[shareKeyOf(cand)]?.year || 0
-          if (y) {
-            groupYear = y
-            break
+        if (!cardYear) {
+          for (const cand of sorted) {
+            const y = cand.year || resolvedPosters[shareKeyOf(cand)]?.year || 0
+            if (y) {
+              cardYear = y
+              break
+            }
           }
         }
+
+        const finalPoster = cardPoster || sharedPoster || primary.poster
+        const finalYear = cardYear || sharedYear || primary.year
+        const finalDisplayTitle =
+          primaryResolved?.displayTitle ||
+          cardPosterTitle ||
+          sharedDisplayTitle ||
+          primary.displayTitle ||
+          primary.title
+
+        aggregated.push({
+          ...primary,
+          key: primaryKey,
+          displayTitle: finalDisplayTitle,
+          poster: finalPoster,
+          year: finalYear,
+          sourceCount: sorted.length,
+          fallbacks,
+        })
       }
-      aggregated.push({
-        ...primary,
-        poster: groupPoster || primary.poster,
-        year: groupYear || primary.year,
-        sourceCount: sorted.length,
-        fallbacks,
-      })
     }
+
     const withPoster = aggregated.filter((card) =>
       Boolean(card.poster || resolvedPosters[shareKeyOf(card)]?.poster)
     )
-    return withPoster.length > 0 ? withPoster : aggregated
+    const visibleCards = withPoster.length > 0 ? withPoster : aggregated
+    return interleaveCardsByDrive(visibleCards)
   }
 
   const CloudPosterItem = defineComponent({

@@ -13,10 +13,27 @@ const ACCOUNT_BASE = "https://account.guangyapan.com"
 const API_BASE = "https://api.guangyapan.com"
 const GUANGYA_UA = "Mozilla/5.0"
 
-function gyHeaders(accessToken = "") {
-  const h = { "User-Agent": GUANGYA_UA, Accept: "application/json" }
+function gyHeaders(accessToken = "", clientId = GUANGYA_CLIENT_ID) {
+  const h = {
+    "User-Agent": GUANGYA_UA,
+    Accept: "application/json",
+    "X-Client-Id": clientId || GUANGYA_CLIENT_ID,
+  }
   if (accessToken) h.Authorization = `Bearer ${accessToken}`
   return h
+}
+
+async function guangyaFetch(url, options = {}, retries = 1) {
+  const opts = { timeoutMs: 8000, ...options }
+  let lastErr = null
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await host.fetch(url, opts)
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr
 }
 
 function gyStr(v) {
@@ -30,7 +47,7 @@ function gyInt(v) {
 }
 
 export async function startGuangyaQRLogin() {
-  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/device/code`, {
+  const resp = await guangyaFetch(`${ACCOUNT_BASE}/v1/auth/device/code`, {
     method: "POST",
     headers: { ...gyHeaders(), "Content-Type": "application/json" },
     body: { client_id: GUANGYA_CLIENT_ID, scope: "user" },
@@ -39,11 +56,20 @@ export async function startGuangyaQRLogin() {
   if (body?.error || !body?.device_code) {
     throw new Error(body?.error_description || body?.error || "获取光鸭二维码失败")
   }
-  const qrContent = body.verification_uri_complete || body.verification_uri
+  const qrContent =
+    gyStr(body.verification_uri_complete) ||
+    gyStr(body.verification_url) ||
+    gyStr(body.verification_uri)
+  if (!qrContent) {
+    throw new Error("获取光鸭二维码链接失败")
+  }
+  const ttlSec = gyInt(body.expires_in) > 30 ? gyInt(body.expires_in) : 300
   return {
     provider: "guangya",
     token: body.device_code,
+    userCode: gyStr(body.user_code),
     clientId: GUANGYA_CLIENT_ID,
+    expiresAt: Date.now() + ttlSec * 1000,
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
     message: "请使用光鸭云盘 App 或微信扫描二维码授权登录",
@@ -53,13 +79,14 @@ export async function startGuangyaQRLogin() {
 export async function refreshGuangyaTokens(refreshToken, clientId = GUANGYA_CLIENT_ID) {
   const rt = gyStr(refreshToken)
   if (!rt) throw new Error("光鸭 refresh_token 为空")
-  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/token`, {
+  const cid = clientId || GUANGYA_CLIENT_ID
+  const resp = await guangyaFetch(`${ACCOUNT_BASE}/v1/auth/token`, {
     method: "POST",
-    headers: { ...gyHeaders(), "Content-Type": "application/json" },
+    headers: { ...gyHeaders("", cid), "Content-Type": "application/json" },
     body: {
       grant_type: "refresh_token",
       refresh_token: rt,
-      client_id: clientId || GUANGYA_CLIENT_ID,
+      client_id: cid,
     },
   })
   const body = await resp.json()
@@ -78,8 +105,8 @@ async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GU
   const cid = clientId || GUANGYA_CLIENT_ID
 
   const doMe = async (tok) =>
-    host.fetch(`${ACCOUNT_BASE}/v1/user/me`, {
-      headers: gyHeaders(tok),
+    guangyaFetch(`${ACCOUNT_BASE}/v1/user/me`, {
+      headers: gyHeaders(tok, cid),
     })
 
   let resp = await doMe(token)
@@ -110,17 +137,30 @@ async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GU
 }
 
 export async function pollGuangyaQRLogin(session) {
+  if (session?.expiresAt && Date.now() > Number(session.expiresAt)) {
+    return { status: "expired", message: "二维码已过期，请点击刷新" }
+  }
   const clientId = session.clientId || GUANGYA_CLIENT_ID
-  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/token`, {
-    method: "POST",
-    headers: { ...gyHeaders(), "Content-Type": "application/json" },
-    body: {
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-      device_code: session.token,
-      client_id: clientId,
-    },
-  })
-  const body = await resp.json()
+  let resp
+  try {
+    resp = await guangyaFetch(`${ACCOUNT_BASE}/v1/auth/token`, {
+      method: "POST",
+      headers: { ...gyHeaders("", clientId), "Content-Type": "application/json" },
+      body: {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        device_code: session.token,
+        client_id: clientId,
+      },
+    })
+  } catch {
+    return { status: "pending", message: "等待扫码授权..." }
+  }
+  let body
+  try {
+    body = await resp.json()
+  } catch {
+    return { status: "pending", message: "等待扫码授权..." }
+  }
   if (body?.error === "authorization_pending" || body?.error === "slow_down") {
     return { status: "pending", message: "等待扫码授权..." }
   }
@@ -133,11 +173,18 @@ export async function pollGuangyaQRLogin(session) {
   if (!body?.access_token && !body?.refresh_token) {
     return { status: "pending", message: "等待扫码授权..." }
   }
-  const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId)
-  return {
-    status: "confirmed",
-    message: "光鸭云盘登录成功",
-    account,
+  try {
+    const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId)
+    return {
+      status: "confirmed",
+      message: "光鸭云盘登录成功",
+      account,
+    }
+  } catch (err) {
+    return {
+      status: "error",
+      message: String(err?.message || err || "光鸭登录校验失败"),
+    }
   }
 }
 

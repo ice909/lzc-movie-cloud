@@ -12,6 +12,7 @@ import {
   parseStrmSignedParams,
 } from "../src/core.mjs"
 import { getQuarkDownloadUrl } from "../src/providers/quark.mjs"
+import { encodeQrMatrix } from "../src/qrcode.mjs"
 import { parseTelegramChannelHtml, searchCloudResources } from "../src/search.mjs"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -827,4 +828,220 @@ test("resolvePosters prefers exact title match over popular sequels and ignores 
   assert.equal(res.posters["quark:im_trilogy"].poster, "/posters/im1.jpg")
   assert.equal(res.posters["quark:im_trilogy"].displayTitle, "钢铁侠")
   assert.equal(res.posters["quark:im_trilogy"].year, 2008)
+})
+
+test("encodeQrMatrix preserves edge-center alignment patterns for v7-v15 payloads (Quark & Guangya QR login)", () => {
+  const assertAlignmentBox = (modules, centerR, centerC) => {
+    for (let dr = -2; dr <= 2; dr++) {
+      for (let dc = -2; dc <= 2; dc++) {
+        const expected = Math.max(Math.abs(dr), Math.abs(dc)) !== 1
+        assert.equal(
+          modules[centerR + dr][centerC + dc],
+          expected,
+          `alignment mismatch at (${centerR + dr}, ${centerC + dc})`
+        )
+      }
+    }
+  }
+
+  // ~131 bytes -> version 8 (Guangya verification_uri_complete length), alignment [6, 24, 42]
+  const gyQr = encodeQrMatrix("gy-device-auth-" + "a".repeat(116))
+  assert.equal(gyQr.version, 8)
+  assertAlignmentBox(gyQr.modules, 6, 24)
+  assertAlignmentBox(gyQr.modules, 24, 6)
+  assertAlignmentBox(gyQr.modules, 24, 24)
+  assertAlignmentBox(gyQr.modules, 42, 42)
+
+  // ~193 bytes -> version 10 (Quark QR login URL length), alignment [6, 28, 50]
+  const qkQr = encodeQrMatrix("qk-weblogin-" + "b".repeat(181))
+  assert.equal(qkQr.version, 10)
+  assertAlignmentBox(qkQr.modules, 6, 28)
+  assertAlignmentBox(qkQr.modules, 28, 6)
+  assertAlignmentBox(qkQr.modules, 28, 28)
+  assertAlignmentBox(qkQr.modules, 50, 50)
+
+  // Extended capacity check (> 213 bytes -> version 11+)
+  const v12Qr = encodeQrMatrix("long-qr-" + "x".repeat(260))
+  assert.ok(v12Qr.version >= 11)
+})
+
+test("Quark & Guangya QR login end-to-end flows handle request_id, empty nickname, X-Client-Id, and transient retry", async () => {
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  const kvStore = new Map()
+  const seenQuarkUrls = []
+  const seenGuangyaHeaders = []
+  let quarkPollStep = 0
+  let gyDeviceCodeAttempts = 0
+  let gyPollStep = 0
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Map,
+    Set,
+    Error,
+    Promise,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    Uint8Array,
+    host: {
+      crypto: {
+        randomHex: (n) => "ab".repeat(n),
+      },
+      cache: { get: () => ({ found: false }), put() {} },
+      kv: {
+        get: (k) => (kvStore.has(k) ? { found: true, value: kvStore.get(k) } : { found: false }),
+        set: (k, v) => kvStore.set(k, v),
+        delete: (k) => kvStore.delete(k),
+      },
+      settings: { all: () => ({}) },
+      log: { info() {}, warn() {}, error() {} },
+      fetch: async (url, opts = {}) => {
+        if (url.includes("/cas/ajax/getTokenForQrcodeLogin")) {
+          seenQuarkUrls.push(url)
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({ status: 2000000, data: { members: { token: "sta_qk_token_1234567890" } } }),
+          }
+        }
+        if (url.includes("/cas/ajax/getServiceTicketByQrcodeToken")) {
+          seenQuarkUrls.push(url)
+          quarkPollStep += 1
+          if (quarkPollStep === 1) {
+            return { ok: true, status: 200, setCookies: [], json: async () => ({ status: 50004001, message: "waiting" }) }
+          }
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({ status: 2000000, data: { members: { service_ticket: "st_998877" } } }),
+          }
+        }
+        if (url.includes("/account/info?st=")) {
+          return {
+            ok: true,
+            status: 200,
+            setCookies: ["__pus=pus_tok; Path=/", "ctoken=ct_1; Path=/"],
+            json: async () => ({ success: true, data: { nickname: "" } }),
+          }
+        }
+        if (url.includes("/account/info?fr=pc")) {
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({ success: true, data: { nickname: "" } }),
+          }
+        }
+        if (url.includes("/1/clouddrive/member")) {
+          return {
+            ok: true,
+            status: 200,
+            setCookies: ["__puus=puus_tok; Path=/"],
+            json: async () => ({
+              code: 0,
+              data: { member_type: "SUPER_VIP", total_capacity: 6 * 1024 ** 4, use_capacity: 1024 ** 4, nickname: "" },
+            }),
+          }
+        }
+        if (url.includes("/1/clouddrive/capacity/growth/info")) {
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({ code: 0, data: { member_type: "SUPER_VIP" } }),
+          }
+        }
+        if (url.includes("/v1/auth/device/code")) {
+          gyDeviceCodeAttempts += 1
+          seenGuangyaHeaders.push(opts.headers || {})
+          if (gyDeviceCodeAttempts === 1) {
+            throw new Error("transient connect timeout")
+          }
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({
+              device_code: "gy_dev_code_1",
+              user_code: "GY-USER-1",
+              expires_in: 120,
+              verification_url: "gy-auth-device-" + "z".repeat(116),
+            }),
+          }
+        }
+        if (url.includes("/v1/auth/token")) {
+          seenGuangyaHeaders.push(opts.headers || {})
+          gyPollStep += 1
+          if (gyPollStep === 1) {
+            return { ok: false, status: 400, setCookies: [], json: async () => ({ error: "authorization_pending" }) }
+          }
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({ access_token: "gy_acc_tok", refresh_token: "gy_ref_tok" }),
+          }
+        }
+        if (url.includes("/v1/user/me")) {
+          seenGuangyaHeaders.push(opts.headers || {})
+          return {
+            ok: true,
+            status: 200,
+            setCookies: [],
+            json: async () => ({ id: "u_gy_1", nickname: "光鸭测试员" }),
+          }
+        }
+        throw new Error(`unexpected fetch url: ${url}`)
+      },
+    },
+  }
+
+  const wrapped = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(sandbox)
+  new vm.Script(wrapped, { filename: "dist/backend.js" }).runInContext(sandbox)
+  const plugin = sandbox.__pluginExports
+
+  // 1. Quark QR login
+  const qkStart = await plugin.actions.startQRLogin({ provider: "quark" })
+  assert.ok(qkStart.qrImageDataUri.startsWith("data:image/svg+xml;"))
+  assert.ok(seenQuarkUrls[0].includes("request_id="))
+
+  const qkPoll1 = await plugin.actions.pollQRLogin({ sessionId: qkStart.sessionId })
+  assert.equal(qkPoll1.status, "pending")
+  assert.ok(seenQuarkUrls[1].includes("request_id="))
+
+  const qkPoll2 = await plugin.actions.pollQRLogin({ sessionId: qkStart.sessionId })
+  assert.equal(qkPoll2.status, "confirmed")
+  assert.equal(qkPoll2.account.nickname, "夸克用户")
+  assert.ok(qkPoll2.account.loggedIn)
+
+  // 2. Guangya QR login (transient connect timeout retried + verification_url fallback + X-Client-Id)
+  const gyStart = await plugin.actions.startQRLogin({ provider: "guangya" })
+  assert.equal(gyDeviceCodeAttempts, 2)
+  assert.ok(gyStart.qrImageDataUri.startsWith("data:image/svg+xml;"))
+  assert.equal(seenGuangyaHeaders[0]["X-Client-Id"], "aMe-8VSlkrbQXpUR")
+
+  const gyPoll1 = await plugin.actions.pollQRLogin({ sessionId: gyStart.sessionId })
+  assert.equal(gyPoll1.status, "pending")
+
+  const gyPoll2 = await plugin.actions.pollQRLogin({ sessionId: gyStart.sessionId })
+  assert.equal(gyPoll2.status, "confirmed")
+  assert.equal(gyPoll2.account.nickname, "光鸭测试员")
 })

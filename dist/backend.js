@@ -790,7 +790,12 @@ var QR_VERSION_M = [
   [18, [[4, 31]]],
   [22, [[2, 38], [2, 39]]],
   [22, [[3, 36], [2, 37]]],
-  [26, [[4, 43], [1, 44]]]
+  [26, [[4, 43], [1, 44]]],
+  [30, [[1, 50], [4, 51]]],
+  [22, [[6, 36], [2, 37]]],
+  [22, [[8, 37], [1, 38]]],
+  [24, [[4, 40], [5, 41]]],
+  [24, [[5, 41], [5, 42]]]
 ];
 var QR_ALIGNMENT = [
   null,
@@ -803,8 +808,38 @@ var QR_ALIGNMENT = [
   [6, 22, 38],
   [6, 24, 42],
   [6, 26, 46],
-  [6, 28, 50]
+  [6, 28, 50],
+  [6, 30, 54],
+  [6, 32, 58],
+  [6, 34, 62],
+  [6, 26, 46, 66],
+  [6, 26, 48, 70]
 ];
+function encodeUtf8Bytes(str) {
+  const s = String(str || "");
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(s);
+  }
+  const out = [];
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp <= 127) {
+      out.push(cp);
+    } else if (cp <= 2047) {
+      out.push(192 | cp >> 6, 128 | cp & 63);
+    } else if (cp <= 65535) {
+      out.push(224 | cp >> 12, 128 | cp >> 6 & 63, 128 | cp & 63);
+    } else {
+      out.push(
+        240 | cp >> 18,
+        128 | cp >> 12 & 63,
+        128 | cp >> 6 & 63,
+        128 | cp & 63
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
 function qrGfMul(a, b) {
   let x = a;
   let y = b;
@@ -871,7 +906,7 @@ function qrSelectVersion(byteLen) {
     const maxBytes = Math.floor((totalData * 8 - headerBits) / 8);
     if (byteLen <= maxBytes) return { version: v, totalData };
   }
-  throw new Error(`QR content too long (${byteLen} bytes, max 213)`);
+  throw new Error(`QR content too long (${byteLen} bytes, max 412)`);
 }
 function qrBuildCodewords(bytes, version, totalData) {
   const bits = [];
@@ -948,6 +983,18 @@ function qrMaskBit(mask, r, c) {
       return false;
   }
 }
+function qrFinderLikeLinePenalty(getBit, size) {
+  let penalty = 0;
+  for (let i = 0; i <= size - 11; i++) {
+    if (getBit(i) && !getBit(i + 1) && getBit(i + 2) && getBit(i + 3) && getBit(i + 4) && !getBit(i + 5) && getBit(i + 6) && !getBit(i + 7) && !getBit(i + 8) && !getBit(i + 9) && !getBit(i + 10)) {
+      penalty += 40;
+    }
+    if (!getBit(i) && !getBit(i + 1) && !getBit(i + 2) && !getBit(i + 3) && getBit(i + 4) && !getBit(i + 5) && getBit(i + 6) && getBit(i + 7) && getBit(i + 8) && !getBit(i + 9) && getBit(i + 10)) {
+      penalty += 40;
+    }
+  }
+  return penalty;
+}
 function qrPenaltyScore(modules, size) {
   let score = 0;
   for (let r = 0; r < size; r++) {
@@ -986,6 +1033,12 @@ function qrPenaltyScore(modules, size) {
       }
     }
   }
+  for (let r = 0; r < size; r++) {
+    score += qrFinderLikeLinePenalty((c) => modules[r][c], size);
+  }
+  for (let c = 0; c < size; c++) {
+    score += qrFinderLikeLinePenalty((r) => modules[r][c], size);
+  }
   let dark = 0;
   for (let r = 0; r < size; r++) {
     for (let c = 0; c < size; c++) {
@@ -1009,7 +1062,7 @@ function qrPlaceFormat(modules, size, mask) {
   }
 }
 function encodeQrMatrix(text) {
-  const bytes = new TextEncoder().encode(String(text || ""));
+  const bytes = encodeUtf8Bytes(text);
   const { version, totalData } = qrSelectVersion(bytes.length);
   const size = version * 4 + 17;
   const codewords = qrBuildCodewords(bytes, version, totalData);
@@ -1036,14 +1089,11 @@ function encodeQrMatrix(text) {
   placeFinder(0, 0);
   placeFinder(0, size - 7);
   placeFinder(size - 7, 0);
-  for (let i = 8; i < size - 8; i++) {
-    setFunc(6, i, i % 2 === 0);
-    setFunc(i, 6, i % 2 === 0);
-  }
   const alignPos = QR_ALIGNMENT[version];
   for (const ar of alignPos) {
     for (const ac of alignPos) {
-      if (isFunc[ar][ac]) continue;
+      const overlapsFinder = ar <= 8 && ac <= 8 || ar <= 8 && ac >= size - 8 || ar >= size - 8 && ac <= 8;
+      if (overlapsFinder) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dist = Math.max(Math.abs(dr), Math.abs(dc));
@@ -1051,6 +1101,10 @@ function encodeQrMatrix(text) {
         }
       }
     }
+  }
+  for (let i = 8; i < size - 8; i++) {
+    if (!isFunc[6][i]) setFunc(6, i, i % 2 === 0);
+    if (!isFunc[i][6]) setFunc(i, 6, i % 2 === 0);
   }
   for (let i = 0; i <= 8; i++) {
     if (i !== 6) {
@@ -1144,10 +1198,26 @@ var GUANGYA_CLIENT_ID = "aMe-8VSlkrbQXpUR";
 var ACCOUNT_BASE = "https://account.guangyapan.com";
 var API_BASE = "https://api.guangyapan.com";
 var GUANGYA_UA = "Mozilla/5.0";
-function gyHeaders(accessToken = "") {
-  const h = { "User-Agent": GUANGYA_UA, Accept: "application/json" };
+function gyHeaders(accessToken = "", clientId = GUANGYA_CLIENT_ID) {
+  const h = {
+    "User-Agent": GUANGYA_UA,
+    Accept: "application/json",
+    "X-Client-Id": clientId || GUANGYA_CLIENT_ID
+  };
   if (accessToken) h.Authorization = `Bearer ${accessToken}`;
   return h;
+}
+async function guangyaFetch(url, options = {}, retries = 1) {
+  const opts = { timeoutMs: 8e3, ...options };
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await host.fetch(url, opts);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 function gyStr(v) {
   if (v === null || v === void 0) return "";
@@ -1158,7 +1228,7 @@ function gyInt(v) {
   return Number.isFinite(n) ? n : 0;
 }
 async function startGuangyaQRLogin() {
-  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/device/code`, {
+  const resp = await guangyaFetch(`${ACCOUNT_BASE}/v1/auth/device/code`, {
     method: "POST",
     headers: { ...gyHeaders(), "Content-Type": "application/json" },
     body: { client_id: GUANGYA_CLIENT_ID, scope: "user" }
@@ -1167,11 +1237,17 @@ async function startGuangyaQRLogin() {
   if (body?.error || !body?.device_code) {
     throw new Error(body?.error_description || body?.error || "获取光鸭二维码失败");
   }
-  const qrContent = body.verification_uri_complete || body.verification_uri;
+  const qrContent = gyStr(body.verification_uri_complete) || gyStr(body.verification_url) || gyStr(body.verification_uri);
+  if (!qrContent) {
+    throw new Error("获取光鸭二维码链接失败");
+  }
+  const ttlSec = gyInt(body.expires_in) > 30 ? gyInt(body.expires_in) : 300;
   return {
     provider: "guangya",
     token: body.device_code,
+    userCode: gyStr(body.user_code),
     clientId: GUANGYA_CLIENT_ID,
+    expiresAt: Date.now() + ttlSec * 1e3,
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
     message: "请使用光鸭云盘 App 或微信扫描二维码授权登录"
@@ -1180,13 +1256,14 @@ async function startGuangyaQRLogin() {
 async function refreshGuangyaTokens(refreshToken, clientId = GUANGYA_CLIENT_ID) {
   const rt = gyStr(refreshToken);
   if (!rt) throw new Error("光鸭 refresh_token 为空");
-  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/token`, {
+  const cid = clientId || GUANGYA_CLIENT_ID;
+  const resp = await guangyaFetch(`${ACCOUNT_BASE}/v1/auth/token`, {
     method: "POST",
-    headers: { ...gyHeaders(), "Content-Type": "application/json" },
+    headers: { ...gyHeaders("", cid), "Content-Type": "application/json" },
     body: {
       grant_type: "refresh_token",
       refresh_token: rt,
-      client_id: clientId || GUANGYA_CLIENT_ID
+      client_id: cid
     }
   });
   const body = await resp.json();
@@ -1202,8 +1279,8 @@ async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GU
   let token = gyStr(accessToken);
   let rToken = gyStr(refreshToken);
   const cid = clientId || GUANGYA_CLIENT_ID;
-  const doMe = async (tok) => host.fetch(`${ACCOUNT_BASE}/v1/user/me`, {
-    headers: gyHeaders(tok)
+  const doMe = async (tok) => guangyaFetch(`${ACCOUNT_BASE}/v1/user/me`, {
+    headers: gyHeaders(tok, cid)
   });
   let resp = await doMe(token);
   if (resp.status === 401 && rToken) {
@@ -1232,17 +1309,30 @@ async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GU
   };
 }
 async function pollGuangyaQRLogin(session) {
+  if (session?.expiresAt && Date.now() > Number(session.expiresAt)) {
+    return { status: "expired", message: "二维码已过期，请点击刷新" };
+  }
   const clientId = session.clientId || GUANGYA_CLIENT_ID;
-  const resp = await host.fetch(`${ACCOUNT_BASE}/v1/auth/token`, {
-    method: "POST",
-    headers: { ...gyHeaders(), "Content-Type": "application/json" },
-    body: {
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-      device_code: session.token,
-      client_id: clientId
-    }
-  });
-  const body = await resp.json();
+  let resp;
+  try {
+    resp = await guangyaFetch(`${ACCOUNT_BASE}/v1/auth/token`, {
+      method: "POST",
+      headers: { ...gyHeaders("", clientId), "Content-Type": "application/json" },
+      body: {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        device_code: session.token,
+        client_id: clientId
+      }
+    });
+  } catch {
+    return { status: "pending", message: "等待扫码授权..." };
+  }
+  let body;
+  try {
+    body = await resp.json();
+  } catch {
+    return { status: "pending", message: "等待扫码授权..." };
+  }
   if (body?.error === "authorization_pending" || body?.error === "slow_down") {
     return { status: "pending", message: "等待扫码授权..." };
   }
@@ -1255,12 +1345,19 @@ async function pollGuangyaQRLogin(session) {
   if (!body?.access_token && !body?.refresh_token) {
     return { status: "pending", message: "等待扫码授权..." };
   }
-  const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId);
-  return {
-    status: "confirmed",
-    message: "光鸭云盘登录成功",
-    account
-  };
+  try {
+    const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId);
+    return {
+      status: "confirmed",
+      message: "光鸭云盘登录成功",
+      account
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      message: String(err?.message || err || "光鸭登录校验失败")
+    };
+  }
 }
 async function verifyGuangyaToken(credential, refreshToken = "") {
   let accessToken = gyStr(credential).replace(/^Bearer\s+/i, "");
@@ -2492,15 +2589,27 @@ function quarkHeaders(cookie = "") {
   if (cookie) headers.Cookie = cookie;
   return headers;
 }
+function quarkRequestId() {
+  let hex = "";
+  if (typeof host !== "undefined" && typeof host?.crypto?.randomHex === "function") {
+    hex = String(host.crypto.randomHex(16) || "").toLowerCase();
+  }
+  if (hex.length < 32) {
+    hex = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+  }
+  const variant = (parseInt(hex[16], 16) & 3 | 8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 async function startQuarkQRLogin() {
-  const url = `${UOP_BASE}/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2`;
+  const reqId = quarkRequestId();
+  const url = `${UOP_BASE}/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=${encodeURIComponent(reqId)}`;
   const resp = await host.fetch(url, { headers: quarkHeaders() });
   const data = await resp.json();
   const token = data?.data?.members?.token;
   if (!resp.ok || data?.status !== 2e6 || !token) {
     throw new Error(data?.message || "获取夸克登录二维码失败");
   }
-  const qrContent = `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}&client_id=532&ssb=weblogin&uc_param_str=&uc_biz_str=S%3Acustom%7CC%3Atitlebar_fix`;
+  const qrContent = `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}&client_id=532&ssb=weblogin&uc_param_str=&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400`;
   return {
     provider: "quark",
     token,
@@ -2510,7 +2619,8 @@ async function startQuarkQRLogin() {
   };
 }
 async function pollQuarkQRLogin(session) {
-  const url = `${UOP_BASE}/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=1.2&token=${encodeURIComponent(session.token)}`;
+  const reqId = quarkRequestId();
+  const url = `${UOP_BASE}/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=1.2&token=${encodeURIComponent(session.token)}&request_id=${encodeURIComponent(reqId)}`;
   const resp = await host.fetch(url, { headers: quarkHeaders() });
   const data = await resp.json();
   if (data?.status === 50004001) {
@@ -2519,79 +2629,112 @@ async function pollQuarkQRLogin(session) {
   if (data?.status === 50004002) {
     return { status: "expired", message: "二维码已过期，请重新生成" };
   }
+  if (data?.status !== 2e6) {
+    const msg = String(data?.message || "").trim();
+    if (msg.includes("过期")) {
+      return { status: "expired", message: msg };
+    }
+    return { status: "scanned", message: msg || "已扫码，请在夸克 App 上点击确认" };
+  }
   const st = data?.data?.members?.service_ticket;
-  if (data?.status !== 2e6 || !st) {
-    return { status: "pending", message: data?.message || "等待确认..." };
+  if (!st) {
+    return { status: "error", message: "夸克登录票据为空，请刷新二维码重试" };
   }
-  const loginResp = await host.fetch(
-    `${PAN_BASE}/account/info?st=${encodeURIComponent(st)}&lw=scan`,
-    { headers: quarkHeaders() }
-  );
-  const cookie = mergeCookieString("", loginResp.setCookies || loginResp.headers?.setCookies?.() || []);
-  if (!cookie) {
-    throw new Error("夸克登录成功但未返回有效 Cookie");
+  try {
+    const loginResp = await host.fetch(
+      `${PAN_BASE}/account/info?st=${encodeURIComponent(st)}&lw=scan`,
+      { headers: quarkHeaders() }
+    );
+    const cookie = mergeCookieString("", loginResp.setCookies || loginResp.headers?.setCookies?.() || []);
+    if (!cookie) {
+      throw new Error("夸克登录成功但未返回有效 Cookie");
+    }
+    let hintNickname = "";
+    try {
+      const loginInfo = await loginResp.json();
+      hintNickname = String(loginInfo?.data?.nickname || loginInfo?.data?.mobilekps || "").trim();
+    } catch {
+    }
+    const account = await verifyQuarkCookie(cookie, hintNickname);
+    return {
+      status: "confirmed",
+      message: "夸克网盘登录成功",
+      account
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      message: String(err?.message || err || "夸克登录校验失败")
+    };
   }
-  const account = await verifyQuarkCookie(cookie);
-  return {
-    status: "confirmed",
-    message: "夸克网盘登录成功",
-    account
-  };
 }
-async function verifyQuarkCookie(cookie) {
+async function verifyQuarkCookie(cookie, hintNickname = "") {
   const cleanCookie = String(cookie || "").trim();
   if (!cleanCookie) throw new Error("夸克 Cookie 不能为空");
-  const resp = await host.fetch(`${PAN_BASE}/account/info?fr=pc&platform=pc`, {
-    headers: quarkHeaders(cleanCookie)
-  });
-  const merged = mergeCookieString(cleanCookie, resp.setCookies || []);
-  const info = await resp.json();
-  const nickname = info?.data?.nickname || info?.data?.mobilekps;
-  if (!resp.ok || !info?.success || !nickname) {
-    throw new Error("夸克 Cookie 无效或已过期");
+  let merged = cleanCookie;
+  let infoOk = false;
+  let infoNickname = "";
+  try {
+    const resp = await host.fetch(`${PAN_BASE}/account/info?fr=pc&platform=pc`, {
+      headers: quarkHeaders(merged)
+    });
+    merged = mergeCookieString(merged, resp.setCookies || resp.headers?.setCookies?.() || []);
+    const info = await resp.json();
+    const hasAccountObj = Boolean(info?.data && typeof info.data === "object" && !Array.isArray(info.data));
+    infoOk = Boolean(resp.ok && info?.success && hasAccountObj);
+    infoNickname = String(info?.data?.nickname || info?.data?.mobilekps || "").trim();
+  } catch {
   }
-  let detail = "";
+  let memberOk = false;
+  let memberNickname = "";
+  let memberType = "";
   let usedBytes = 0;
   let totalBytes = 0;
   try {
     const memberResp = await host.fetch(`${DRIVE_BASE}/member?pr=ucpro&fr=pc&fetch_subscribe=true`, {
       headers: quarkHeaders(merged)
     });
+    merged = mergeCookieString(merged, memberResp.setCookies || memberResp.headers?.setCookies?.() || []);
     const m = await memberResp.json();
-    const memberType = m?.data?.member_type || "";
-    const total = Number(m?.data?.total_capacity || 0);
-    const used = Number(m?.data?.use_capacity || 0);
-    if (total > 0) {
-      totalBytes = total;
-      usedBytes = Math.max(0, used);
+    if (memberResp.ok && m?.code === 0) {
+      memberOk = true;
+      memberNickname = String(m?.data?.nickname || "").trim();
+      memberType = String(m?.data?.member_type || "").trim();
+      const total = Number(m?.data?.total_capacity || 0);
+      const used = Number(m?.data?.use_capacity || 0);
+      if (total > 0) {
+        totalBytes = total;
+        usedBytes = Math.max(0, used);
+      }
     }
-    const capText = total > 0 ? `${(used / 1024 ** 4).toFixed(2)}TB / ${(total / 1024 ** 4).toFixed(1)}TB` : "";
-    detail = [memberType, capText].filter(Boolean).join(" · ");
   } catch {
+  }
+  if (!infoOk && !memberOk) {
+    throw new Error("夸克 Cookie 无效或已过期");
   }
   try {
     const growthResp = await host.fetch(`${DRIVE_BASE}/capacity/growth/info?pr=ucpro&fr=pc&uc_param_str=`, {
       headers: quarkHeaders(merged)
     });
-    const finalCookie = mergeCookieString(merged, growthResp.setCookies || []);
-    return {
-      cookie: finalCookie,
-      nickname: String(nickname),
-      detail,
-      usedBytes,
-      totalBytes,
-      updatedAt: Date.now()
-    };
+    merged = mergeCookieString(merged, growthResp.setCookies || growthResp.headers?.setCookies?.() || []);
+    const g = await growthResp.json();
+    const gType = String(g?.data?.member_type || "").trim();
+    if (gType && (!memberType || memberType === "NORMAL")) {
+      memberType = gType;
+    }
   } catch {
-    return {
-      cookie: merged,
-      nickname: String(nickname),
-      detail,
-      usedBytes,
-      totalBytes,
-      updatedAt: Date.now()
-    };
   }
+  const capText = totalBytes > 0 ? `${(usedBytes / 1024 ** 4).toFixed(2)}TB / ${(totalBytes / 1024 ** 4).toFixed(1)}TB` : "";
+  const detail = [memberType, capText].filter(Boolean).join(" · ");
+  const nickname = infoNickname || memberNickname || String(hintNickname || "").trim() || "夸克用户";
+  return {
+    cookie: merged,
+    nickname,
+    detail,
+    usedBytes,
+    totalBytes,
+    updatedAt: Date.now()
+  };
 }
 async function listQuarkDirEntries(cookie, parentFid = "0") {
   const pdir = String(parentFid || "0") || "0";
@@ -4964,6 +5107,9 @@ var backend_default = {
         const status = saveAccount(session.provider, res.account);
         deleteUserKv(`${KV_QR_PREFIX}${sessionId}`);
         return { status: "confirmed", message: res.message, account: status, accounts: getAccountStatuses() };
+      }
+      if (res.status === "expired" || res.status === "cancelled" || res.status === "error") {
+        deleteUserKv(`${KV_QR_PREFIX}${sessionId}`);
       }
       return res;
     },

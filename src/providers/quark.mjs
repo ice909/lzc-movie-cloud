@@ -54,15 +54,31 @@ export function quarkHeaders(cookie = "") {
   return headers
 }
 
+function quarkRequestId() {
+  let hex = ""
+  if (typeof host !== "undefined" && typeof host?.crypto?.randomHex === "function") {
+    hex = String(host.crypto.randomHex(16) || "").toLowerCase()
+  }
+  if (hex.length < 32) {
+    hex = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("")
+  }
+  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
 export async function startQuarkQRLogin() {
-  const url = `${UOP_BASE}/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2`
+  const reqId = quarkRequestId()
+  const url = `${UOP_BASE}/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=${encodeURIComponent(reqId)}`
   const resp = await host.fetch(url, { headers: quarkHeaders() })
   const data = await resp.json()
   const token = data?.data?.members?.token
   if (!resp.ok || data?.status !== 2000000 || !token) {
     throw new Error(data?.message || "获取夸克登录二维码失败")
   }
-  const qrContent = `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}&client_id=532&ssb=weblogin&uc_param_str=&uc_biz_str=S%3Acustom%7CC%3Atitlebar_fix`
+  const qrContent =
+    `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}` +
+    "&client_id=532&ssb=weblogin&uc_param_str=" +
+    "&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400"
   return {
     provider: "quark",
     token,
@@ -73,7 +89,10 @@ export async function startQuarkQRLogin() {
 }
 
 export async function pollQuarkQRLogin(session) {
-  const url = `${UOP_BASE}/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=1.2&token=${encodeURIComponent(session.token)}`
+  const reqId = quarkRequestId()
+  const url =
+    `${UOP_BASE}/cas/ajax/getServiceTicketByQrcodeToken?client_id=532&v=1.2` +
+    `&token=${encodeURIComponent(session.token)}&request_id=${encodeURIComponent(reqId)}`
   const resp = await host.fetch(url, { headers: quarkHeaders() })
   const data = await resp.json()
 
@@ -83,84 +102,124 @@ export async function pollQuarkQRLogin(session) {
   if (data?.status === 50004002) {
     return { status: "expired", message: "二维码已过期，请重新生成" }
   }
-  const st = data?.data?.members?.service_ticket
-  if (data?.status !== 2000000 || !st) {
-    return { status: "pending", message: data?.message || "等待确认..." }
+  if (data?.status !== 2000000) {
+    const msg = String(data?.message || "").trim()
+    if (msg.includes("过期")) {
+      return { status: "expired", message: msg }
+    }
+    return { status: "scanned", message: msg || "已扫码，请在夸克 App 上点击确认" }
   }
 
-  const loginResp = await host.fetch(
-    `${PAN_BASE}/account/info?st=${encodeURIComponent(st)}&lw=scan`,
-    { headers: quarkHeaders() }
-  )
-  const cookie = mergeCookieString("", loginResp.setCookies || loginResp.headers?.setCookies?.() || [])
-  if (!cookie) {
-    throw new Error("夸克登录成功但未返回有效 Cookie")
+  const st = data?.data?.members?.service_ticket
+  if (!st) {
+    return { status: "error", message: "夸克登录票据为空，请刷新二维码重试" }
   }
-  const account = await verifyQuarkCookie(cookie)
-  return {
-    status: "confirmed",
-    message: "夸克网盘登录成功",
-    account,
+
+  try {
+    const loginResp = await host.fetch(
+      `${PAN_BASE}/account/info?st=${encodeURIComponent(st)}&lw=scan`,
+      { headers: quarkHeaders() }
+    )
+    const cookie = mergeCookieString("", loginResp.setCookies || loginResp.headers?.setCookies?.() || [])
+    if (!cookie) {
+      throw new Error("夸克登录成功但未返回有效 Cookie")
+    }
+    let hintNickname = ""
+    try {
+      const loginInfo = await loginResp.json()
+      hintNickname = String(loginInfo?.data?.nickname || loginInfo?.data?.mobilekps || "").trim()
+    } catch {
+      // optional nickname hint from ticket exchange response
+    }
+    const account = await verifyQuarkCookie(cookie, hintNickname)
+    return {
+      status: "confirmed",
+      message: "夸克网盘登录成功",
+      account,
+    }
+  } catch (err) {
+    return {
+      status: "error",
+      message: String(err?.message || err || "夸克登录校验失败"),
+    }
   }
 }
 
-export async function verifyQuarkCookie(cookie) {
+export async function verifyQuarkCookie(cookie, hintNickname = "") {
   const cleanCookie = String(cookie || "").trim()
   if (!cleanCookie) throw new Error("夸克 Cookie 不能为空")
 
-  const resp = await host.fetch(`${PAN_BASE}/account/info?fr=pc&platform=pc`, {
-    headers: quarkHeaders(cleanCookie),
-  })
-  const merged = mergeCookieString(cleanCookie, resp.setCookies || [])
-  const info = await resp.json()
-  const nickname = info?.data?.nickname || info?.data?.mobilekps
-  if (!resp.ok || !info?.success || !nickname) {
-    throw new Error("夸克 Cookie 无效或已过期")
+  let merged = cleanCookie
+  let infoOk = false
+  let infoNickname = ""
+  try {
+    const resp = await host.fetch(`${PAN_BASE}/account/info?fr=pc&platform=pc`, {
+      headers: quarkHeaders(merged),
+    })
+    merged = mergeCookieString(merged, resp.setCookies || resp.headers?.setCookies?.() || [])
+    const info = await resp.json()
+    const hasAccountObj = Boolean(info?.data && typeof info.data === "object" && !Array.isArray(info.data))
+    infoOk = Boolean(resp.ok && info?.success && hasAccountObj)
+    infoNickname = String(info?.data?.nickname || info?.data?.mobilekps || "").trim()
+  } catch {
+    // fallback to /member check below
   }
 
-  let detail = ""
+  let memberOk = false
+  let memberNickname = ""
+  let memberType = ""
   let usedBytes = 0
   let totalBytes = 0
   try {
     const memberResp = await host.fetch(`${DRIVE_BASE}/member?pr=ucpro&fr=pc&fetch_subscribe=true`, {
       headers: quarkHeaders(merged),
     })
+    merged = mergeCookieString(merged, memberResp.setCookies || memberResp.headers?.setCookies?.() || [])
     const m = await memberResp.json()
-    const memberType = m?.data?.member_type || ""
-    const total = Number(m?.data?.total_capacity || 0)
-    const used = Number(m?.data?.use_capacity || 0)
-    if (total > 0) {
-      totalBytes = total
-      usedBytes = Math.max(0, used)
+    if (memberResp.ok && m?.code === 0) {
+      memberOk = true
+      memberNickname = String(m?.data?.nickname || "").trim()
+      memberType = String(m?.data?.member_type || "").trim()
+      const total = Number(m?.data?.total_capacity || 0)
+      const used = Number(m?.data?.use_capacity || 0)
+      if (total > 0) {
+        totalBytes = total
+        usedBytes = Math.max(0, used)
+      }
     }
-    const capText = total > 0 ? `${(used / 1024 ** 4).toFixed(2)}TB / ${(total / 1024 ** 4).toFixed(1)}TB` : ""
-    detail = [memberType, capText].filter(Boolean).join(" · ")
   } catch {
-    // optional capacity detail
+    // optional when /account/info already verified
+  }
+
+  if (!infoOk && !memberOk) {
+    throw new Error("夸克 Cookie 无效或已过期")
   }
 
   try {
     const growthResp = await host.fetch(`${DRIVE_BASE}/capacity/growth/info?pr=ucpro&fr=pc&uc_param_str=`, {
       headers: quarkHeaders(merged),
     })
-    const finalCookie = mergeCookieString(merged, growthResp.setCookies || [])
-    return {
-      cookie: finalCookie,
-      nickname: String(nickname),
-      detail,
-      usedBytes,
-      totalBytes,
-      updatedAt: Date.now(),
+    merged = mergeCookieString(merged, growthResp.setCookies || growthResp.headers?.setCookies?.() || [])
+    const g = await growthResp.json()
+    const gType = String(g?.data?.member_type || "").trim()
+    if (gType && (!memberType || memberType === "NORMAL")) {
+      memberType = gType
     }
   } catch {
-    return {
-      cookie: merged,
-      nickname: String(nickname),
-      detail,
-      usedBytes,
-      totalBytes,
-      updatedAt: Date.now(),
-    }
+    // optional growth info
+  }
+
+  const capText = totalBytes > 0 ? `${(usedBytes / 1024 ** 4).toFixed(2)}TB / ${(totalBytes / 1024 ** 4).toFixed(1)}TB` : ""
+  const detail = [memberType, capText].filter(Boolean).join(" · ")
+  const nickname = infoNickname || memberNickname || String(hintNickname || "").trim() || "夸克用户"
+
+  return {
+    cookie: merged,
+    nickname,
+    detail,
+    usedBytes,
+    totalBytes,
+    updatedAt: Date.now(),
   }
 }
 

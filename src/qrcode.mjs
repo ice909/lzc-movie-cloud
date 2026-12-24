@@ -1,4 +1,4 @@
-// Pure-JS ISO/IEC 18004 QR Code SVG encoder (Byte mode, EC level M, versions 1-10).
+// Pure-JS ISO/IEC 18004 QR Code SVG encoder (Byte mode, EC level M, versions 1-15).
 // Generates self-contained SVG Data URIs inside the QuickJS sandbox.
 
 const QR_VERSION_M = [
@@ -14,6 +14,11 @@ const QR_VERSION_M = [
   [22, [[2, 38], [2, 39]]],
   [22, [[3, 36], [2, 37]]],
   [26, [[4, 43], [1, 44]]],
+  [30, [[1, 50], [4, 51]]],
+  [22, [[6, 36], [2, 37]]],
+  [22, [[8, 37], [1, 38]]],
+  [24, [[4, 40], [5, 41]]],
+  [24, [[5, 41], [5, 42]]],
 ]
 
 const QR_ALIGNMENT = [
@@ -28,7 +33,38 @@ const QR_ALIGNMENT = [
   [6, 24, 42],
   [6, 26, 46],
   [6, 28, 50],
+  [6, 30, 54],
+  [6, 32, 58],
+  [6, 34, 62],
+  [6, 26, 46, 66],
+  [6, 26, 48, 70],
 ]
+
+function encodeUtf8Bytes(str) {
+  const s = String(str || "")
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(s)
+  }
+  const out = []
+  for (const ch of s) {
+    const cp = ch.codePointAt(0)
+    if (cp <= 0x7f) {
+      out.push(cp)
+    } else if (cp <= 0x7ff) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f))
+    } else if (cp <= 0xffff) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f))
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      )
+    }
+  }
+  return new Uint8Array(out)
+}
 
 function qrGfMul(a, b) {
   let x = a
@@ -102,7 +138,7 @@ function qrSelectVersion(byteLen) {
     const maxBytes = Math.floor((totalData * 8 - headerBits) / 8)
     if (byteLen <= maxBytes) return { version: v, totalData }
   }
-  throw new Error(`QR content too long (${byteLen} bytes, max 213)`)
+  throw new Error(`QR content too long (${byteLen} bytes, max 412)`)
 }
 
 function qrBuildCodewords(bytes, version, totalData) {
@@ -188,6 +224,45 @@ function qrMaskBit(mask, r, c) {
   }
 }
 
+function qrFinderLikeLinePenalty(getBit, size) {
+  let penalty = 0
+  for (let i = 0; i <= size - 11; i++) {
+    // 10111010000
+    if (
+      getBit(i) &&
+      !getBit(i + 1) &&
+      getBit(i + 2) &&
+      getBit(i + 3) &&
+      getBit(i + 4) &&
+      !getBit(i + 5) &&
+      getBit(i + 6) &&
+      !getBit(i + 7) &&
+      !getBit(i + 8) &&
+      !getBit(i + 9) &&
+      !getBit(i + 10)
+    ) {
+      penalty += 40
+    }
+    // 00001011101
+    if (
+      !getBit(i) &&
+      !getBit(i + 1) &&
+      !getBit(i + 2) &&
+      !getBit(i + 3) &&
+      getBit(i + 4) &&
+      !getBit(i + 5) &&
+      getBit(i + 6) &&
+      getBit(i + 7) &&
+      getBit(i + 8) &&
+      !getBit(i + 9) &&
+      getBit(i + 10)
+    ) {
+      penalty += 40
+    }
+  }
+  return penalty
+}
+
 function qrPenaltyScore(modules, size) {
   let score = 0
   // Rule 1: 5+ consecutive same-colored modules in row/col
@@ -228,6 +303,13 @@ function qrPenaltyScore(modules, size) {
       }
     }
   }
+  // Rule 3: 1:1:3:1:1 finder-like pattern preceded or followed by 4 light modules
+  for (let r = 0; r < size; r++) {
+    score += qrFinderLikeLinePenalty((c) => modules[r][c], size)
+  }
+  for (let c = 0; c < size; c++) {
+    score += qrFinderLikeLinePenalty((r) => modules[r][c], size)
+  }
   // Rule 4: dark/light balance
   let dark = 0
   for (let r = 0; r < size; r++) {
@@ -257,7 +339,7 @@ function qrPlaceFormat(modules, size, mask) {
 }
 
 export function encodeQrMatrix(text) {
-  const bytes = new TextEncoder().encode(String(text || ""))
+  const bytes = encodeUtf8Bytes(text)
   const { version, totalData } = qrSelectVersion(bytes.length)
   const size = version * 4 + 17
   const codewords = qrBuildCodewords(bytes, version, totalData)
@@ -289,17 +371,16 @@ export function encodeQrMatrix(text) {
   placeFinder(0, size - 7)
   placeFinder(size - 7, 0)
 
-  // Timing patterns
-  for (let i = 8; i < size - 8; i++) {
-    setFunc(6, i, i % 2 === 0)
-    setFunc(i, 6, i % 2 === 0)
-  }
-
-  // Alignment patterns
+  // Alignment patterns (skip only when overlapping the 3 corner finder patterns;
+  // in versions >= 7, edge-center alignment patterns straddle row 6 / col 6 timing lines)
   const alignPos = QR_ALIGNMENT[version]
   for (const ar of alignPos) {
     for (const ac of alignPos) {
-      if (isFunc[ar][ac]) continue
+      const overlapsFinder =
+        (ar <= 8 && ac <= 8) ||
+        (ar <= 8 && ac >= size - 8) ||
+        (ar >= size - 8 && ac <= 8)
+      if (overlapsFinder) continue
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dist = Math.max(Math.abs(dr), Math.abs(dc))
@@ -307,6 +388,12 @@ export function encodeQrMatrix(text) {
         }
       }
     }
+  }
+
+  // Timing patterns
+  for (let i = 8; i < size - 8; i++) {
+    if (!isFunc[6][i]) setFunc(6, i, i % 2 === 0)
+    if (!isFunc[i][6]) setFunc(i, 6, i % 2 === 0)
   }
 
   // Reserve format info areas + dark module

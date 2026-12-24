@@ -1386,6 +1386,9 @@ export default {
         deleteUserKv(`${KV_QR_PREFIX}${sessionId}`)
         return { status: "confirmed", message: res.message, account: status, accounts: getAccountStatuses() }
       }
+      if (res.status === "expired" || res.status === "cancelled" || res.status === "error") {
+        deleteUserKv(`${KV_QR_PREFIX}${sessionId}`)
+      }
       return res
     },
 

@@ -635,7 +635,7 @@ export function register(ctx) {
           }
         }
 
-        function scheduleQrPoll(sessionId, provider) {
+        function scheduleQrPoll(sessionId, provider, failCount = 0) {
           clearQrPoll()
           pollTimer = setTimeout(async () => {
             if (activeTab.value !== provider || !sessionId) return
@@ -659,9 +659,13 @@ export function register(ctx) {
                 return
               }
               if (res?.message) qrStatus.value = res.message
-              scheduleQrPoll(sessionId, provider)
-            } catch {
-              scheduleQrPoll(sessionId, provider)
+              scheduleQrPoll(sessionId, provider, 0)
+            } catch (err) {
+              if (failCount + 1 >= 3) {
+                qrStatus.value = String(err?.message || "轮询扫码状态失败，请点击刷新重试")
+                return
+              }
+              scheduleQrPoll(sessionId, provider, failCount + 1)
             }
           }, 2000)
         }

@@ -72,7 +72,7 @@ export async function startGuangyaQRLogin() {
     expiresAt: Date.now() + ttlSec * 1000,
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
-    message: "请使用光鸭云盘 App 或微信扫描二维码授权登录",
+    message: "请使用光鸭云盘 App 或微信扫码登录",
   }
 }
 
@@ -153,16 +153,16 @@ export async function pollGuangyaQRLogin(session) {
       },
     })
   } catch {
-    return { status: "pending", message: "等待扫码授权..." }
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" }
   }
   let body
   try {
     body = await resp.json()
   } catch {
-    return { status: "pending", message: "等待扫码授权..." }
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" }
   }
   if (body?.error === "authorization_pending" || body?.error === "slow_down") {
-    return { status: "pending", message: "等待扫码授权..." }
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" }
   }
   if (body?.error === "expired_token" || body?.error === "access_denied") {
     return { status: "expired", message: body?.error_description || "授权已取消或过期" }
@@ -171,7 +171,7 @@ export async function pollGuangyaQRLogin(session) {
     return { status: "error", message: body?.error_description || body.error }
   }
   if (!body?.access_token && !body?.refresh_token) {
-    return { status: "pending", message: "等待扫码授权..." }
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" }
   }
   try {
     const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId)

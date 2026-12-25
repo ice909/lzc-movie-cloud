@@ -1250,7 +1250,7 @@ async function startGuangyaQRLogin() {
     expiresAt: Date.now() + ttlSec * 1e3,
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
-    message: "请使用光鸭云盘 App 或微信扫描二维码授权登录"
+    message: "请使用光鸭云盘 App 或微信扫码登录"
   };
 }
 async function refreshGuangyaTokens(refreshToken, clientId = GUANGYA_CLIENT_ID) {
@@ -1325,16 +1325,16 @@ async function pollGuangyaQRLogin(session) {
       }
     });
   } catch {
-    return { status: "pending", message: "等待扫码授权..." };
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" };
   }
   let body;
   try {
     body = await resp.json();
   } catch {
-    return { status: "pending", message: "等待扫码授权..." };
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" };
   }
   if (body?.error === "authorization_pending" || body?.error === "slow_down") {
-    return { status: "pending", message: "等待扫码授权..." };
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" };
   }
   if (body?.error === "expired_token" || body?.error === "access_denied") {
     return { status: "expired", message: body?.error_description || "授权已取消或过期" };
@@ -1343,7 +1343,7 @@ async function pollGuangyaQRLogin(session) {
     return { status: "error", message: body?.error_description || body.error };
   }
   if (!body?.access_token && !body?.refresh_token) {
-    return { status: "pending", message: "等待扫码授权..." };
+    return { status: "pending", message: "请使用光鸭云盘 App 或微信扫码登录" };
   }
   try {
     const account = await fetchGuangyaProfile(body.access_token || "", body.refresh_token || "", clientId);
@@ -2020,7 +2020,7 @@ async function startPan115QRLogin() {
     extraSign: p115JsonStr(body?.data?.sign),
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
-    message: "请使用 115 App 扫描二维码（Android 协议，直链免 Cookie）"
+    message: "请使用 115 App 扫码登录"
   };
 }
 async function completePan115QRLogin(uid) {
@@ -2067,7 +2067,7 @@ async function pollPan115QRLogin(session) {
   }
   const code = Number(body?.data?.status ?? -1);
   if (code === 0) {
-    return { status: "pending", message: "等待扫码..." };
+    return { status: "pending", message: "请使用 115 App 扫码登录" };
   }
   if (code === 1) {
     return { status: "scanned", message: "已扫码，请在 115 App 上点击确认登录" };
@@ -2615,7 +2615,7 @@ async function startQuarkQRLogin() {
     token,
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
-    message: "请使用夸克 App 扫描二维码登录"
+    message: "请使用夸克 App 扫码登录"
   };
 }
 async function pollQuarkQRLogin(session) {
@@ -2624,7 +2624,7 @@ async function pollQuarkQRLogin(session) {
   const resp = await host.fetch(url, { headers: quarkHeaders() });
   const data = await resp.json();
   if (data?.status === 50004001) {
-    return { status: "pending", message: "等待扫码..." };
+    return { status: "pending", message: "请使用夸克 App 扫码登录" };
   }
   if (data?.status === 50004002) {
     return { status: "expired", message: "二维码已过期，请重新生成" };

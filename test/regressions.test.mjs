@@ -1022,9 +1022,11 @@ test("Quark & Guangya QR login end-to-end flows handle request_id, empty nicknam
   const qkStart = await plugin.actions.startQRLogin({ provider: "quark" })
   assert.ok(qkStart.qrImageDataUri.startsWith("data:image/svg+xml;"))
   assert.ok(seenQuarkUrls[0].includes("request_id="))
+  assert.equal(qkStart.message, "请使用夸克 App 扫码登录")
 
   const qkPoll1 = await plugin.actions.pollQRLogin({ sessionId: qkStart.sessionId })
   assert.equal(qkPoll1.status, "pending")
+  assert.equal(qkPoll1.message, qkStart.message)
   assert.ok(seenQuarkUrls[1].includes("request_id="))
 
   const qkPoll2 = await plugin.actions.pollQRLogin({ sessionId: qkStart.sessionId })
@@ -1037,9 +1039,11 @@ test("Quark & Guangya QR login end-to-end flows handle request_id, empty nicknam
   assert.equal(gyDeviceCodeAttempts, 2)
   assert.ok(gyStart.qrImageDataUri.startsWith("data:image/svg+xml;"))
   assert.equal(seenGuangyaHeaders[0]["X-Client-Id"], "aMe-8VSlkrbQXpUR")
+  assert.equal(gyStart.message, "请使用光鸭云盘 App 或微信扫码登录")
 
   const gyPoll1 = await plugin.actions.pollQRLogin({ sessionId: gyStart.sessionId })
   assert.equal(gyPoll1.status, "pending")
+  assert.equal(gyPoll1.message, gyStart.message)
 
   const gyPoll2 = await plugin.actions.pollQRLogin({ sessionId: gyStart.sessionId })
   assert.equal(gyPoll2.status, "confirmed")

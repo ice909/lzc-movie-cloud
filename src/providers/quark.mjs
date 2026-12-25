@@ -84,7 +84,7 @@ export async function startQuarkQRLogin() {
     token,
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
-    message: "请使用夸克 App 扫描二维码登录",
+    message: "请使用夸克 App 扫码登录",
   }
 }
 
@@ -97,7 +97,7 @@ export async function pollQuarkQRLogin(session) {
   const data = await resp.json()
 
   if (data?.status === 50004001) {
-    return { status: "pending", message: "等待扫码..." }
+    return { status: "pending", message: "请使用夸克 App 扫码登录" }
   }
   if (data?.status === 50004002) {
     return { status: "expired", message: "二维码已过期，请重新生成" }

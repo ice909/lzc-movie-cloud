@@ -1,14 +1,19 @@
 import { defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 
 const DRIVE_LIST = [
-  { key: "quark", label: "夸克网盘", short: "夸克", credentialLabel: "Cookie" },
-  { key: "115", label: "115网盘", short: "115", credentialLabel: "Cookie" },
-  { key: "guangya", label: "光鸭云盘", short: "光鸭", credentialLabel: "Access Token" },
+  { key: "quark", label: "夸克网盘", short: "夸克", credentialLabel: "Cookie", qrPrompt: "请使用夸克 App 扫码登录" },
+  { key: "115", label: "115网盘", short: "115", credentialLabel: "Cookie", qrPrompt: "请使用 115 App 扫码登录" },
+  { key: "guangya", label: "光鸭云盘", short: "光鸭", credentialLabel: "Access Token", qrPrompt: "请使用光鸭云盘 App 或微信扫码登录" },
 ]
 
 function driveShortLabel(driveType) {
   const hit = DRIVE_LIST.find((d) => d.key === driveType)
   return hit ? hit.short : String(driveType || "网盘")
+}
+
+function defaultQrPrompt(driveType) {
+  const hit = DRIVE_LIST.find((d) => d.key === driveType)
+  return hit?.qrPrompt || `请使用${driveShortLabel(driveType)} App 扫码登录`
 }
 
 const MAX_POSTER_ENRICH_BATCH = 6
@@ -618,7 +623,7 @@ export function register(ctx) {
         async function loadQr(provider) {
           clearQrPoll()
           qrData.value = null
-          qrStatus.value = ""
+          qrStatus.value = defaultQrPrompt(provider)
           if (accountsState[provider]?.loggedIn) return
 
           qrLoading.value = true
@@ -626,7 +631,7 @@ export function register(ctx) {
             const res = await ctx.plugin.invoke("startQRLogin", { provider })
             if (activeTab.value !== provider) return
             qrData.value = res
-            qrStatus.value = res.message || `请使用${driveShortLabel(provider)} App 扫码登录`
+            qrStatus.value = res.message || defaultQrPrompt(provider)
             scheduleQrPoll(res.sessionId, provider)
           } catch (err) {
             qrStatus.value = String(err?.message || "获取二维码失败")
@@ -658,7 +663,9 @@ export function register(ctx) {
                 qrStatus.value = res.message || "二维码已失效，请点击刷新"
                 return
               }
-              if (res?.message) qrStatus.value = res.message
+              if (res?.status !== "pending" && res?.message) {
+                qrStatus.value = res.message
+              }
               scheduleQrPoll(sessionId, provider, 0)
             } catch (err) {
               if (failCount + 1 >= 3) {
@@ -886,7 +893,7 @@ export function register(ctx) {
                             })
                           : h("span", { class: "cloud-qr-empty" }, "二维码加载失败"),
                     ]),
-                    h("div", { class: "cloud-qr-status" }, qrStatus.value || `请使用 ${drive.label} App 扫码登录`),
+                    h("div", { class: "cloud-qr-status" }, qrStatus.value || defaultQrPrompt(provider)),
                   ]),
                   h("div", { class: "cloud-acc-footer" }, [
                     h(

@@ -320,7 +320,7 @@ export async function startPan115QRLogin() {
     extraSign: p115JsonStr(body?.data?.sign),
     qrContent,
     qrImageDataUri: qrCodeToSvgDataUri(qrContent, 240),
-    message: "请使用 115 App 扫描二维码（Android 协议，直链免 Cookie）",
+    message: "请使用 115 App 扫码登录",
   }
 }
 
@@ -375,7 +375,7 @@ export async function pollPan115QRLogin(session) {
 
   const code = Number(body?.data?.status ?? -1)
   if (code === 0) {
-    return { status: "pending", message: "等待扫码..." }
+    return { status: "pending", message: "请使用 115 App 扫码登录" }
   }
   if (code === 1) {
     return { status: "scanned", message: "已扫码，请在 115 App 上点击确认登录" }

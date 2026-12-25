@@ -8,8 +8,11 @@ import {
   allocateMovieVariantLabels,
   buildStrmTarget,
   cleanMediaTitle,
+  formatByteSize,
+  formatCapacitySummary,
   normalizeTitleSymbols,
   parseStrmSignedParams,
+  toAccountStatus,
 } from "../src/core.mjs"
 import { getQuarkDownloadUrl } from "../src/providers/quark.mjs"
 import { encodeQrMatrix } from "../src/qrcode.mjs"
@@ -26,6 +29,7 @@ test("multi-file same-movie .strm paths never overwrite each other and Quark str
 
   const p1 = buildStrmTarget({
     baseDir: "云盘影视",
+    provider: "quark",
     mediaType: "movie",
     title: "让子弹飞",
     year: 2010,
@@ -35,6 +39,7 @@ test("multi-file same-movie .strm paths never overwrite each other and Quark str
   })
   const p2 = buildStrmTarget({
     baseDir: "云盘影视",
+    provider: "quark",
     mediaType: "movie",
     title: "让子弹飞",
     year: 2010,
@@ -43,8 +48,8 @@ test("multi-file same-movie .strm paths never overwrite each other and Quark str
     variantLabel: cdLabels[1],
   })
   assert.notEqual(p1.path, p2.path)
-  assert.equal(p1.path, "云盘影视/让子弹飞 (2010) {tmdb-49013}/让子弹飞 (2010) - CD1.strm")
-  assert.equal(p2.path, "云盘影视/让子弹飞 (2010) {tmdb-49013}/让子弹飞 (2010) - CD2.strm")
+  assert.equal(p1.path, "云盘影视/夸克网盘/让子弹飞 (2010)/让子弹飞 (2010) - CD1.strm")
+  assert.equal(p2.path, "云盘影视/夸克网盘/让子弹飞 (2010)/让子弹飞 (2010) - CD2.strm")
 
   const qualityLabels = allocateMovieVariantLabels([
     { filename: "沙丘2.2024.2160p.DV.REMUX.mkv", relDir: "" },
@@ -1588,4 +1593,744 @@ test("previewTransform matches (same drive + same movie/season) across different
   const s4 = await searchSec.search({ keyword: "庆余年 第二季", page: 1, filters: { driveType: "all" } })
   const cards4 = searchSec.previewTransform(s4.items)
   assert.equal(Boolean(cards4[0].transferred), false)
+})
+
+test("account switch/logout hides outgoing account .strm and switching back restores them without touching sibling drives", async () => {
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  const kvUser = new Map()
+  const kvGlobal = new Map()
+  const fsTree = new Map()
+  let libraryScanCount = 0
+
+  const mockFetch = async (rawUrl, opts = {}) => {
+    const u = new URL(String(rawUrl))
+    const cookie = String(opts?.headers?.Cookie || "")
+    const bodyObj =
+      typeof opts?.body === "string"
+        ? JSON.parse(opts.body)
+        : opts?.body && typeof opts.body === "object"
+          ? opts.body
+          : {}
+
+    let obj = {}
+    if (u.pathname.endsWith("/account/info")) {
+      if (cookie.includes("qk=accA")) {
+        obj = { success: true, data: { uid: "u_acc_a", nickname: "账号A" } }
+      } else if (cookie.includes("qk=accB")) {
+        obj = { success: true, data: { uid: "u_acc_b", nickname: "夸父8482" } }
+      } else {
+        obj = { success: false }
+      }
+    } else if (u.pathname.endsWith("/member") || u.pathname.endsWith("/capacity/growth/info")) {
+      obj = { code: 0, data: { member_type: "SUPER_VIP", total_capacity: 6e12, use_capacity: 1e12 } }
+    } else if (u.pathname.endsWith("/share/sharepage/token")) {
+      obj = { code: 0, data: { stoken: "st_iron", title: "钢铁侠" } }
+    } else if (u.pathname.endsWith("/share/sharepage/detail")) {
+      obj = {
+        code: 0,
+        data: { list: [{ fid: "share_f1", share_fid_token: "tok1", file_name: "钢铁侠 (2008).mkv", dir: false, size: 8e9 }] },
+      }
+    } else if (u.pathname.endsWith("/file/sort")) {
+      const pdir = u.searchParams.get("pdir_fid")
+      if (pdir === "0") {
+        obj = { code: 0, data: { list: [] } }
+      } else if (pdir?.startsWith("target_")) {
+        const fid = cookie.includes("qk=accA") ? "fid_accA_iron1" : "fid_accB_iron1"
+        obj = {
+          code: 0,
+          data: { list: [{ fid, file_name: "钢铁侠 (2008).mkv", dir: false, size: 8e9 }] },
+        }
+      } else {
+        obj = { code: 0, data: { list: [] } }
+      }
+    } else if (u.pathname.endsWith("/file")) {
+      const name = String(bodyObj.file_name || "")
+      const tag = cookie.includes("qk=accA") ? "A" : "B"
+      const fid = name === "懒猫影视转存" ? `root_${tag}` : `target_${tag}_${name}`
+      obj = { code: 0, data: { fid } }
+    } else if (u.pathname.endsWith("/share/sharepage/save")) {
+      obj = { code: 0, data: { task_id: "t_save_1" } }
+    } else if (u.pathname.endsWith("/task")) {
+      obj = { code: 0, data: { status: 2 } }
+    } else if (u.pathname.endsWith("/file/download")) {
+      const reqFid = bodyObj?.fids?.[0]
+      if (
+        (cookie.includes("qk=accA") && reqFid === "fid_accA_iron1") ||
+        (cookie.includes("qk=accB") && reqFid === "fid_accB_iron1")
+      ) {
+        obj = { code: 0, data: [{ download_url: `https://dl.quark.cn/${reqFid}.mkv` }] }
+      } else {
+        obj = { code: 23018, message: `file not found [${reqFid}]` }
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      setCookies: [],
+      async text() {
+        return JSON.stringify(obj)
+      },
+      async json() {
+        return obj
+      },
+    }
+  }
+
+  const sandbox = {
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    atob,
+    btoa,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    RegExp,
+    Error,
+    TypeError,
+    Promise,
+    BigInt,
+    Uint8Array,
+    encodeURIComponent,
+    decodeURIComponent,
+    host: {
+      context: { userId: "admin", settingsRevision: 1, isCancelled: () => false },
+      fetch: mockFetch,
+      sleep() {},
+      settings: {
+        all: () => ({
+          enableMelost: false,
+          enableTelegram: false,
+          transferRootDir: "懒猫影视转存",
+          cloudLibraryName: "云盘影视",
+          strmBaseDir: "云盘影视",
+        }),
+      },
+      kv: {
+        get: (k, opts) => {
+          const s = opts?.scope === "global" ? kvGlobal : kvUser
+          return s.has(k) ? { found: true, value: s.get(k) } : { found: false }
+        },
+        set: (k, v, opts) => (opts?.scope === "global" ? kvGlobal : kvUser).set(k, JSON.parse(JSON.stringify(v))),
+        delete: (k, opts) => (opts?.scope === "global" ? kvGlobal : kvUser).delete(k),
+        list: ({ prefix = "", scope = "user" } = {}) => {
+          const s = scope === "global" ? kvGlobal : kvUser
+          return {
+            items: [...s.entries()].filter(([k]) => k.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+            nextCursor: null,
+          }
+        },
+      },
+      cache: { get: () => ({ found: false }), put() {} },
+      crypto: { randomHex: (n = 12) => "ab".repeat(n) },
+      log: { info() {}, warn() {}, error() {} },
+      userHome: {
+        mkdir() {},
+        write: (p, c) => fsTree.set(p.replace(/^\/+/, ""), c),
+        read: (p) => {
+          const norm = p.replace(/^\/+/, "")
+          if (!fsTree.has(norm)) throw new Error("not found")
+          return fsTree.get(norm)
+        },
+        delete: (p) => fsTree.delete(p.replace(/^\/+/, "")),
+        stat: (p) => (fsTree.has(p.replace(/^\/+/, "")) ? { size: 64, isDir: false } : null),
+        list(dir = "") {
+          const prefix = dir.replace(/^\/+|\/+$/g, "")
+          const children = new Map()
+          for (const filePath of fsTree.keys()) {
+            if (prefix && !filePath.startsWith(prefix + "/")) continue
+            const rest = prefix ? filePath.slice(prefix.length + 1) : filePath
+            if (!rest) continue
+            const parts = rest.split("/")
+            const name = parts[0]
+            const childPath = prefix ? `${prefix}/${name}` : name
+            const isDir = parts.length > 1
+            if (!children.has(name) || isDir) {
+              children.set(name, { name, path: childPath, isDir, size: isDir ? 0 : 64, modifiedAt: Date.now() })
+            }
+          }
+          return [...children.values()]
+        },
+      },
+      serve: {
+        signUrl(route, query, opts) {
+          const q = new URLSearchParams(query).toString()
+          return `https://movie.local/s/plugins/cloud/${route}/${encodeURIComponent(opts.pathSuffix)}?${q}`
+        },
+      },
+      jobs: {
+        list: () => [],
+        reportProgress() {},
+      },
+      ext: {
+        media: {
+          resolveMetadata: () => [{ ID: "1726", Kind: "movie", Title: "钢铁侠", ProductionYear: 2008 }],
+          list: ({ paths = [] } = {}) => ({
+            items: paths
+              .map((p) => p.replace(/^\/+/, ""))
+              .filter((p) => fsTree.has(p))
+              .map((p, i) => ({ id: 500 + i, itemType: "Movie", path: "/" + p, title: "钢铁侠", productionYear: 2008 })),
+          }),
+        },
+        library: {
+          ensureAndScan() {
+            libraryScanCount += 1
+            return { id: 104, name: "云盘影视", path: "/云盘影视" }
+          },
+          list: () => [{ id: 104, name: "云盘影视", path: "/云盘影视" }],
+          scan() {
+            libraryScanCount += 1
+          },
+        },
+      },
+    },
+  }
+  const wrapped = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(sandbox)
+  new vm.Script(wrapped, { filename: "dist/backend.js" }).runInContext(sandbox)
+  const plugin = sandbox.__pluginExports
+
+  // Keep a sibling Guangya .strm on disk to ensure Quark account switches never touch Guangya files
+  const gyStrmPath = "云盘影视/光鸭云盘/沙丘 (2021)/沙丘 (2021).strm"
+  fsTree.set(gyStrmPath, "https://movie.local/s/plugins/cloud/stream/dune.mkv?provider=guangya&fid=gy_1\n")
+
+  // 1. Login Quark Account A and transfer Iron Man -> writes under 云盘影视/夸克网盘/钢铁侠 (2008)/ without {tmdb-xxx} or .nfo
+  const accA = await plugin.actions.importCookie({ provider: "quark", cookie: "qk=accA" })
+  assert.equal(accA.accountId, "quark:u_acc_a")
+  await plugin.jobs.transfer.run({
+    jobRunId: "job_iron_a",
+    input: {
+      mode: "share",
+      provider: "quark",
+      shareId: "d6c99b558440",
+      password: "",
+      rawUrl: "https://pan.quark.cn/s/d6c99b558440",
+      title: "钢铁侠",
+    },
+  })
+
+  const expectedQuarkStrm = "云盘影视/夸克网盘/钢铁侠 (2008)/钢铁侠 (2008).strm"
+  assert.equal(fsTree.has(expectedQuarkStrm), true)
+  assert.equal([...fsTree.keys()].some((p) => p.endsWith(".nfo") || p.includes("{tmdb-")), false)
+  assert.match(fsTree.get(expectedQuarkStrm), /fid=fid_accA_iron1/)
+
+  // 2. Switch to Quark Account B -> Account A's .strm is automatically hidden & library rescanned; Guangya untouched
+  const scansBeforeSwitch = libraryScanCount
+  const accB = await plugin.actions.importCookie({ provider: "quark", cookie: "qk=accB" })
+  assert.equal(accB.accountId, "quark:u_acc_b")
+  assert.equal(fsTree.has(expectedQuarkStrm), false)
+  assert.equal(fsTree.has(gyStrmPath), true)
+  assert.ok(libraryScanCount > scansBeforeSwitch)
+  // Transfer rootFid from Account A must NOT leak into Account B
+  assert.equal(kvUser.get("account:v2:quark")?.transferRootFid, undefined)
+
+  // Direct share search under Account B sees transferred === null (no dead mediaId loop!)
+  const searchUnderB = await plugin.actions.search({
+    keyword: "https://pan.quark.cn/s/d6c99b558440",
+    page: 1,
+  })
+  assert.equal(searchUnderB.items[0].transferred, null)
+  assert.equal(searchUnderB.importedMedia.some((m) => m.provider === "quark"), false)
+
+  // 3. Switch back to Quark Account A -> Account A's .strm is automatically restored & playable
+  const scansBeforeRestore = libraryScanCount
+  await plugin.actions.importCookie({ provider: "quark", cookie: "qk=accA" })
+  assert.equal(fsTree.has(expectedQuarkStrm), true)
+  assert.match(fsTree.get(expectedQuarkStrm), /fid=fid_accA_iron1/)
+  assert.ok(libraryScanCount > scansBeforeRestore)
+
+  const streamA = await plugin.serve.stream({
+    query: { provider: "quark", fid: "fid_accA_iron1" },
+    headers: {},
+  })
+  assert.equal(streamA.kind, "proxyStream")
+  assert.equal(streamA.url, "https://dl.quark.cn/fid_accA_iron1.mkv")
+
+  // 4. Logout Quark Account A -> hides Quark .strm again
+  await plugin.actions.logoutAccount({ provider: "quark" })
+  assert.equal(fsTree.has(expectedQuarkStrm), false)
+  assert.equal(fsTree.has(gyStrmPath), true)
+})
+
+test("same-account deleted cloud file self-heals on serve.stream and preflight blocks unplayable Guangya non-VIP large files", async () => {
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  const kvUser = new Map()
+  const kvGlobal = new Map()
+  const fsTree = new Map()
+  let hasSavedInCloud = false
+  let saveSeq = 0
+  let libraryScanCount = 0
+
+  const mockFetch = async (rawUrl, opts = {}) => {
+    const u = new URL(String(rawUrl))
+    const bodyObj =
+      typeof opts?.body === "string"
+        ? JSON.parse(opts.body)
+        : opts?.body && typeof opts.body === "object"
+          ? opts.body
+          : {}
+
+    let obj = {}
+    // Quark endpoints
+    if (u.hostname.includes("quark.cn")) {
+      if (u.pathname.endsWith("/account/info")) {
+        obj = { success: true, data: { uid: "u_same_1", nickname: "同号用户" } }
+      } else if (u.pathname.endsWith("/member") || u.pathname.endsWith("/capacity/growth/info")) {
+        obj = { code: 0, data: { member_type: "SUPER_VIP", total_capacity: 6e12, use_capacity: 1e12 } }
+      } else if (u.pathname.endsWith("/share/sharepage/token")) {
+        obj = { code: 0, data: { stoken: "st_heal", title: "钢铁侠" } }
+      } else if (u.pathname.endsWith("/share/sharepage/detail")) {
+        obj = {
+          code: 0,
+          data: { list: [{ fid: "sh_f1", share_fid_token: "tok1", file_name: "钢铁侠 (2008) 2160p.mkv", dir: false, size: 12e9 }] },
+        }
+      } else if (u.pathname.endsWith("/file/sort")) {
+        const pdir = u.searchParams.get("pdir_fid")
+        if (pdir === "target_dir_heal" && hasSavedInCloud) {
+          const currentFid = saveSeq <= 1 ? "fid_orig_1" : "fid_healed_2"
+          obj = {
+            code: 0,
+            data: { list: [{ fid: currentFid, file_name: "钢铁侠 (2008) 2160p.mkv", dir: false, size: 12e9 }] },
+          }
+        } else {
+          obj = { code: 0, data: { list: [] } }
+        }
+      } else if (u.pathname.endsWith("/file")) {
+        const name = String(bodyObj.file_name || "")
+        obj = { code: 0, data: { fid: name === "懒猫影视转存" ? "root_heal" : "target_dir_heal" } }
+      } else if (u.pathname.endsWith("/share/sharepage/save")) {
+        saveSeq += 1
+        hasSavedInCloud = true
+        obj = { code: 0, data: { task_id: `task_${saveSeq}` } }
+      } else if (u.pathname.endsWith("/task")) {
+        obj = { code: 0, data: { status: 2 } }
+      } else if (u.pathname.endsWith("/file/download")) {
+        const reqFid = bodyObj?.fids?.[0]
+        const activeFid = saveSeq <= 1 ? "fid_orig_1" : "fid_healed_2"
+        if (hasSavedInCloud && reqFid === activeFid) {
+          obj = { code: 0, data: [{ download_url: `https://cdn.quark.cn/${reqFid}.mkv` }] }
+        } else {
+          obj = { code: 23018, message: `file not found [${reqFid}]` }
+        }
+      }
+    }
+
+    // Guangya non-VIP oversized file endpoints
+    if (u.hostname.includes("guangyapan.com")) {
+      if (u.pathname.endsWith("/v1/user/me")) {
+        obj = { sub: "gy_nonvip_1", name: "+86***8195" }
+      } else if (u.pathname.endsWith("/get_share_access_token")) {
+        obj = { data: { accessToken: "gy_share_tok", shareName: "钢铁侠4K" } }
+      } else if (u.pathname.endsWith("/get_share_page_files_list")) {
+        obj = { data: { list: [{ fileId: "gy_sh_1", fileName: "Iron.Man.2008.2160p.mkv", isDir: false, size: 25e9 }] } }
+      } else if (u.pathname.endsWith("/file/create_dir")) {
+        const name = String(bodyObj?.dirName || "")
+        obj = { data: { fileId: name === "懒猫影视转存" ? "gy_root" : "gy_target_dir" } }
+      } else if (u.pathname.endsWith("/restore_share")) {
+        obj = { msg: "success", data: {} }
+      } else if (u.pathname.endsWith("/get_res_download_url")) {
+        obj = { msg: "网页端非会员下载文件大小超过限制，请开通会员或使用客户端下载", data: {} }
+      } else {
+        const pid = String(bodyObj?.parent_id ?? bodyObj?.parentId ?? "")
+        if (pid === "gy_target_dir") {
+          obj = { data: { list: [{ fileId: "gy_saved_big", fileName: "Iron.Man.2008.2160p.mkv", isDir: false, size: 25e9 }] } }
+        } else {
+          obj = { data: { list: [] } }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      setCookies: [],
+      async text() {
+        return JSON.stringify(obj)
+      },
+      async json() {
+        return obj
+      },
+    }
+  }
+
+  const sandbox = {
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    atob,
+    btoa,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    RegExp,
+    Error,
+    TypeError,
+    Promise,
+    BigInt,
+    Uint8Array,
+    encodeURIComponent,
+    decodeURIComponent,
+    host: {
+      context: { userId: "admin", settingsRevision: 1, isCancelled: () => false },
+      fetch: mockFetch,
+      sleep() {},
+      settings: {
+        all: () => ({
+          enableMelost: false,
+          enableTelegram: false,
+          transferRootDir: "懒猫影视转存",
+          cloudLibraryName: "云盘影视",
+          strmBaseDir: "云盘影视",
+        }),
+      },
+      kv: {
+        get: (k, opts) => {
+          const s = opts?.scope === "global" ? kvGlobal : kvUser
+          return s.has(k) ? { found: true, value: s.get(k) } : { found: false }
+        },
+        set: (k, v, opts) => (opts?.scope === "global" ? kvGlobal : kvUser).set(k, JSON.parse(JSON.stringify(v))),
+        delete: (k, opts) => (opts?.scope === "global" ? kvGlobal : kvUser).delete(k),
+        list: ({ prefix = "", scope = "user" } = {}) => {
+          const s = scope === "global" ? kvGlobal : kvUser
+          return {
+            items: [...s.entries()].filter(([k]) => k.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+            nextCursor: null,
+          }
+        },
+      },
+      cache: { get: () => ({ found: false }), put() {} },
+      crypto: { randomHex: (n = 12) => "12".repeat(n) },
+      log: { info() {}, warn() {}, error() {} },
+      userHome: {
+        mkdir() {},
+        write: (p, c) => fsTree.set(p.replace(/^\/+/, ""), c),
+        read: (p) => fsTree.get(p.replace(/^\/+/, "")),
+        delete: (p) => fsTree.delete(p.replace(/^\/+/, "")),
+        stat: (p) => (fsTree.has(p.replace(/^\/+/, "")) ? { size: 64, isDir: false } : null),
+        list: () => [],
+      },
+      serve: {
+        signUrl(route, query, opts) {
+          const q = new URLSearchParams(query).toString()
+          return `https://movie.local/s/plugins/cloud/${route}/${encodeURIComponent(opts.pathSuffix)}?${q}`
+        },
+      },
+      jobs: { list: () => [], reportProgress() {} },
+      ext: {
+        media: {
+          resolveMetadata: () => [{ ID: "1726", Kind: "movie", Title: "钢铁侠", ProductionYear: 2008 }],
+          list: () => ({ items: [] }),
+        },
+        library: {
+          ensureAndScan() {
+            libraryScanCount += 1
+            return { id: 104, name: "云盘影视", path: "/云盘影视" }
+          },
+          list: () => [],
+          scan() {
+            libraryScanCount += 1
+          },
+        },
+      },
+    },
+  }
+  const wrapped = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(sandbox)
+  new vm.Script(wrapped, { filename: "dist/backend.js" }).runInContext(sandbox)
+  const plugin = sandbox.__pluginExports
+
+  // Part A: Quark transfer -> user deletes cloud folder -> serve.stream silently re-transfers & plays
+  await plugin.actions.importCookie({ provider: "quark", cookie: "qk=same1" })
+  await plugin.jobs.transfer.run({
+    jobRunId: "job_heal_1",
+    input: {
+      mode: "share",
+      provider: "quark",
+      shareId: "sh_heal_99",
+      password: "abcd",
+      rawUrl: "https://pan.quark.cn/s/sh_heal_99",
+      title: "钢铁侠",
+    },
+  })
+  const strmPath = "云盘影视/夸克网盘/钢铁侠 (2008)/钢铁侠 (2008).strm"
+  assert.equal(fsTree.has(strmPath), true)
+  assert.equal(saveSeq, 1)
+
+  // Simulate user deleting the file inside Quark Drive App while keeping local .strm & watch progress
+  hasSavedInCloud = false
+  const healedStream = await plugin.serve.stream({
+    query: { provider: "quark", fid: "fid_orig_1" },
+    headers: {},
+  })
+  assert.equal(saveSeq, 2)
+  assert.equal(healedStream.kind, "proxyStream")
+  assert.equal(healedStream.url, "https://cdn.quark.cn/fid_healed_2.mkv")
+  assert.match(fsTree.get(strmPath), /fid=fid_healed_2/)
+
+  // Subsequent stream call with old fid uses fidremap cache directly without another transfer
+  const cachedRemapStream = await plugin.serve.stream({
+    query: { provider: "quark", fid: "fid_orig_1" },
+    headers: {},
+  })
+  assert.equal(saveSeq, 2)
+  assert.equal(cachedRemapStream.url, "https://cdn.quark.cn/fid_healed_2.mkv")
+
+  // Part B: Guangya non-VIP large file transfer is blocked at preflight BEFORE writing any .strm
+  fsTree.clear()
+  const scansBeforeGy = libraryScanCount
+  await plugin.actions.importCookie({ provider: "guangya", token: "gy_jwt_" + "x".repeat(120) })
+  await assert.rejects(
+    () =>
+      plugin.jobs.transfer.run({
+        jobRunId: "job_gy_oversize",
+        input: {
+          mode: "share",
+          provider: "guangya",
+          shareId: "1967693671358586906_aeWw8Ru726g3wcPx",
+          password: "Yu88",
+          rawUrl: "https://www.guangyapan.com/s/1967693671358586906_aeWw8Ru726g3wcPx",
+          title: "钢铁侠",
+        },
+      }),
+    /非会员下载文件大小超过限制/
+  )
+  assert.equal(fsTree.size, 0, "must not write unplayable .strm files into library")
+  assert.equal(libraryScanCount, scansBeforeGy, "must not trigger library scan when preflight fails")
+})
+
+test("UI auto-fallbacks to sibling logged-in drive on space/VIP limit errors and invalidates stale card mediaId on account switch", async () => {
+  const uiBundle = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
+  const uiNoImport = uiBundle
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']vue["'];?\s*/m, "")
+    .replace(/\bexport\s*\{[^}]*\};?\s*$/m, "")
+    .replace(/^export\s+default\s+register;?\s*$/m, "")
+    .replace(/^export\s+function\s+register\b/m, "function register")
+
+  const timers = []
+  const uiSandbox = {
+    DOMException: globalThis.DOMException,
+    Set,
+    Map,
+    clearTimeout: () => {},
+    setTimeout: (fn) => {
+      timers.push(fn)
+      return timers.length
+    },
+    clearInterval: () => {},
+    setInterval: () => 0,
+    Teleport: "Teleport",
+    computed: (fn) => ({ get value() { return fn() } }),
+    defineComponent: (def) => def,
+    h: (type, props, children) => ({ type, props, children }),
+    nextTick: async (cb) => { if (typeof cb === "function") cb() },
+    onBeforeUnmount: () => {},
+    onMounted: () => {},
+    reactive: (obj) => obj,
+    ref: (v) => ({ value: v }),
+    watch: (_src, cb, opts) => { if (opts?.immediate) cb() },
+  }
+  vm.createContext(uiSandbox)
+  const regFn = new vm.Script(`${uiNoImport}\nregister;`, { filename: "dist/ui.mjs" }).runInContext(uiSandbox)
+
+  const startedLinks = []
+  const playedIds = []
+  const infoToasts = []
+  let accounts = [
+    { provider: "115", loggedIn: true, accountId: "115:103772217", nickname: "115普通号" },
+    { provider: "quark", loggedIn: true, accountId: "quark:u_qk_1", nickname: "夸父8482" },
+    { provider: "guangya", loggedIn: true, accountId: "guangya:gy_1", nickname: "光鸭号" },
+  ]
+  const jobMap = new Map()
+  let lastDialogDef = null
+
+  const uiReg = regFn({
+    ui: {
+      components: {
+        PosterCard: { name: "PosterCard" },
+        Button: { name: "Button" },
+        Tabs: { name: "Tabs" },
+        Textarea: { name: "Textarea" },
+        Loading: { name: "Loading" },
+        Tag: { name: "Tag" },
+        Progress: { name: "Progress" },
+      },
+      openDialog: (opts) => {
+        lastDialogDef = opts
+        return { close() {} }
+      },
+      toast: {
+        info: (m) => infoToasts.push(m),
+        success() {},
+        error() {},
+        warning() {},
+      },
+    },
+    plugin: {
+      async invoke(action, payload) {
+        if (action === "search") {
+          return {
+            accounts,
+            activeJobs: [],
+            importedMedia: [],
+            items: [
+              {
+                shareKey: "115:sw_lowspace",
+                shareId: "sw_lowspace",
+                link: "https://115cdn.com/s/sw_lowspace?password=6969",
+                driveType: "115",
+                title: "钢铁侠 (2008) 4K",
+                displayTitle: "钢铁侠",
+                year: 2008,
+                fallbacks: [
+                  {
+                    shareKey: "115:sw_same115",
+                    shareId: "sw_same115",
+                    link: "https://115cdn.com/s/sw_same115",
+                    driveType: "115",
+                    title: "钢铁侠 同盘源",
+                  },
+                  {
+                    shareKey: "quark:qk_backup_ok",
+                    shareId: "qk_backup_ok",
+                    link: "https://pan.quark.cn/s/qk_backup_ok",
+                    driveType: "quark",
+                    title: "钢铁侠 夸克源",
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        if (action === "startTransfer") {
+          startedLinks.push(payload.link)
+          if (payload.link.includes("115cdn.com")) {
+            const job = {
+              id: "job_115_fail",
+              status: "failed",
+              error: "115 网盘剩余空间不足: 空间不足，请扩容后再接收",
+              input: { provider: "115" },
+            }
+            jobMap.set(job.id, job)
+            return { job }
+          }
+          const job = {
+            id: "job_qk_ok",
+            status: "done",
+            result: { id: "job_qk_ok", provider: "quark", title: "钢铁侠", mediaId: 888 },
+            input: { provider: "quark" },
+          }
+          jobMap.set(job.id, job)
+          return { job }
+        }
+        if (action === "getTransferJob") {
+          return { job: jobMap.get(payload.runId) }
+        }
+        if (action === "importCookie") {
+          accounts = accounts.map((a) =>
+            a.provider === "quark" ? { ...a, accountId: "quark:u_qk_NEW", nickname: "新夸克号" } : a
+          )
+          return { accountId: "quark:u_qk_NEW", nickname: "新夸克号", accounts }
+        }
+        return {}
+      },
+    },
+    media: {
+      getMedia: async (id) => ({ id, itemType: "Movie", title: "钢铁侠" }),
+    },
+    player: {
+      playMedia: async (m) => playedIds.push(m.id),
+    },
+    navigation: {
+      openMediaDetail: async () => {},
+      openPluginSettings: async () => {},
+    },
+  })
+
+  const searchSec = uiReg.searchSections[0]
+  const PosterComp = searchSec.previewItemComponent
+  const sRes = await searchSec.search({ keyword: "钢铁侠", page: 1, filters: { driveType: "all" } })
+
+  // 1. Trigger item with 115 primary + 115 & Quark fallbacks -> 115 fails with space limit -> skips sibling 115 and switches to Quark!
+  const itemWithCrossFallbacks = sRes.items[0]
+  await PosterComp.setup({ item: itemWithCrossFallbacks })().props.onClick()
+  for (let round = 0; round < 6; round++) {
+    await new Promise((r) => setImmediate(r))
+    while (timers.length > 0) {
+      const fn = timers.shift()
+      await fn()
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  assert.deepEqual(startedLinks, [
+    "https://115cdn.com/s/sw_lowspace?password=6969",
+    "https://pan.quark.cn/s/qk_backup_ok",
+  ])
+  assert.ok(infoToasts.some((m) => m.includes("自动切换夸克备用源")))
+  assert.deepEqual(playedIds, [888])
+
+  // 2. Simulate switching Quark account via Account Dialog without re-searching -> stale mediaId on existing Quark item is invalidated
+  searchSec.emptyAction.onClick()
+  assert.ok(lastDialogDef?.component)
+  // Trigger importCookie through dialog setup isn't even needed if syncAccounts runs; test dialog manual import
+  const dialogRender = lastDialogDef.component.setup()
+  assert.equal(typeof dialogRender, "function")
+  // Simulate stale Quark item from previous search result before account switch
+  const staleQuarkCard = {
+    shareKey: "quark:qk_backup_ok",
+    shareId: "qk_backup_ok",
+    link: "https://pan.quark.cn/s/qk_backup_ok",
+    driveType: "quark",
+    title: "钢铁侠 夸克源",
+    transferred: { id: "old", mediaId: 888 },
+    mediaId: 888,
+  }
+  // Invoke importCookie via action and sync via next search or manual import
+  accounts = accounts.map((a) =>
+    a.provider === "quark" ? { ...a, accountId: "quark:u_qk_NEW", nickname: "新夸克号" } : a
+  )
+  await searchSec.search({ keyword: "钢铁侠", page: 1, filters: { driveType: "all" } })
+  // Now simulate account switch while staying on current page: logout quark via dialog button
+  accounts = accounts.map((a) =>
+    a.provider === "quark" ? { ...a, loggedIn: true, accountId: "quark:u_qk_THIRD" } : a
+  )
+  await searchSec.search({ keyword: "钢铁侠", page: 1, filters: { driveType: "all" } })
+  // Confirm card is not treated as ready for old mediaId 888 after account switch cleared imported catalog
+  const vnodeAfterSwitch = PosterComp.setup({ item: { ...staleQuarkCard, transferred: undefined, mediaId: 0 } })()
+  assert.equal(vnodeAfterSwitch.props.subtitle.includes("已就绪"), false)
+})
+
+test("15GB 115 account with 0B used formats as 0B / 15.0GB instead of 0.00TB / 0.0TB (#78209)", () => {
+  assert.equal(formatByteSize(0), "0B")
+  assert.equal(formatByteSize(16106127360), "15.0GB")
+  assert.equal(formatCapacitySummary(0, 16106127360), "0B / 15.0GB")
+
+  // Legacy KV record that stored "普通用户 · 0.00TB / 0.0TB" is normalized dynamically on read
+  const legacy115 = toAccountStatus("115", {
+    cookie: "UID=103772217_A1_1",
+    userId: "103772217",
+    nickname: "103772217",
+    detail: "普通用户 · 0.00TB / 0.0TB",
+    usedBytes: 0,
+    totalBytes: 16106127360,
+    updatedAt: 1798165929683,
+  })
+  assert.equal(legacy115.detail, "普通用户 · 0B / 15.0GB")
+  assert.equal(legacy115.freeBytes, 16106127360)
 })

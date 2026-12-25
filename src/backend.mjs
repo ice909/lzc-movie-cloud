@@ -1,5 +1,6 @@
 import {
   PROVIDERS,
+  PROVIDER_LABELS,
   allocateMovieVariantLabels,
   buildStrmTarget,
   canonicalShareKey,
@@ -20,6 +21,7 @@ import {
   parseShareLink,
   parseStrmSignedParams,
   providerLabel,
+  resolveAccountIdentity,
   sanitizeRelDir,
   stripSeasonSuffix,
   toAccountStatus,
@@ -57,9 +59,45 @@ const KV_ACCOUNT_PREFIX = "account:v2:"
 const KV_LEGACY_TRANSFERRED = "transferred:v2"
 const KV_TRANSFERRED_INDEX = "transferred:index:v2"
 const KV_TRANSFERRED_ITEM_PREFIX = "transferred:item:"
+const KV_FID_REMAP_PREFIX = "fidremap:"
 const KV_QR_PREFIX = "qr:"
 const KV_DEADLINK_PREFIX = "deadlink:"
 const DEADLINK_TTL_SEC = 86400
+
+const PROVIDER_DIR_NAMES = new Set(Object.values(PROVIDER_LABELS))
+
+function isSameProviderAccount(provider, accA, accB) {
+  if (!accA || !accB || typeof accA !== "object" || typeof accB !== "object") return false
+  const uidA = String(accA.userId || accA.uid || "").trim()
+  const uidB = String(accB.userId || accB.uid || "").trim()
+  if (uidA && uidB) return uidA === uidB
+  const nickA = String(accA.nickname || "").trim()
+  const nickB = String(accB.nickname || "").trim()
+  if (uidA || uidB) {
+    // Same account upgrading from legacy nickname-only record to explicit userId
+    if (nickA && nickB && nickA === nickB) return true
+    return false
+  }
+  if (nickA && nickB) return nickA === nickB
+  const idA = resolveAccountIdentity(provider, accA)
+  const idB = resolveAccountIdentity(provider, accB)
+  return Boolean(idA && idB && idA === idB)
+}
+
+function isRecordOwnedByAccount(record, provider, account) {
+  if (!record || !account) return false
+  if (String(record.provider || "") !== String(provider || "")) return false
+  const recAccId = String(record.accountId || "").trim()
+  const curAccId = resolveAccountIdentity(provider, account)
+  if (!recAccId) return true
+  if (curAccId && recAccId === curAccId) return true
+  // Support smooth upgrade when record was stored with nick:<nickname> and account later gained userId
+  const nick = String(account.nickname || "").trim()
+  if (nick && recAccId === `${provider}:nick:${nick}`) return true
+  const uid = String(account.userId || account.uid || "").trim()
+  if (uid && recAccId === `${provider}:${uid}`) return true
+  return false
+}
 
 function readUserKv(key, fallback = null) {
   const res = host.kv.get(key, { scope: "user" })
@@ -95,8 +133,13 @@ function getProviderAccount(provider) {
 function mergeProviderAccountPreservedFields(provider, prev, accountData) {
   const next = { ...accountData }
   if (!prev || typeof prev !== "object") return next
+  const sameAccount = isSameProviderAccount(provider, prev, next)
+  if (!sameAccount) return next
 
-  if (provider === "115" && (!next.userId || !prev.userId || next.userId === prev.userId)) {
+  if (!next.userId && prev.userId) {
+    next.userId = prev.userId
+  }
+  if (provider === "115") {
     if (!next.transferRootCid && prev.transferRootCid) {
       next.transferRootCid = prev.transferRootCid
       next.transferRootName = prev.transferRootName || ""
@@ -106,7 +149,7 @@ function mergeProviderAccountPreservedFields(provider, prev, accountData) {
       next.transferRootFid = prev.transferRootFid
       next.transferRootName = prev.transferRootName || ""
     }
-  } else if (provider === "guangya" && (!next.userId || !prev.userId || next.userId === prev.userId)) {
+  } else if (provider === "guangya") {
     if (!next.transferRootId && prev.transferRootId) {
       next.transferRootId = prev.transferRootId
       next.transferRootName = prev.transferRootName || ""
@@ -270,6 +313,36 @@ function normalizeRelPath(p) {
   return String(p || "").replace(/^\/+/, "").replace(/\/+/g, "/").trim()
 }
 
+function extractTopFolderUnderBase(strmPath, baseDir) {
+  const safeBase = normalizeRelPath(sanitizeRelDir(baseDir) || "云盘影视")
+  const norm = normalizeRelPath(strmPath)
+  if (!norm) return safeBase
+  if (norm.startsWith(`${safeBase}/`)) {
+    const rest = norm.slice(safeBase.length + 1)
+    const parts = rest.split("/").filter(Boolean)
+    if (parts.length >= 3 && PROVIDER_DIR_NAMES.has(parts[0])) {
+      return `${safeBase}/${parts[0]}/${parts[1]}`
+    }
+    if (parts.length >= 2) {
+      return `${safeBase}/${parts[0]}`
+    }
+    return safeBase
+  }
+  const parts = norm.split("/").filter(Boolean)
+  return parts.length >= 2 ? parts.slice(0, -1).join("/") : norm
+}
+
+function detectProviderFromRelPath(relPath, baseDir) {
+  const safeBase = normalizeRelPath(sanitizeRelDir(baseDir) || "云盘影视")
+  const norm = normalizeRelPath(relPath)
+  if (!norm.startsWith(`${safeBase}/`)) return ""
+  const firstSeg = norm.slice(safeBase.length + 1).split("/")[0] || ""
+  for (const [prov, label] of Object.entries(PROVIDER_LABELS)) {
+    if (label === firstSeg) return prov
+  }
+  return ""
+}
+
 function scanDiskStrmInventory(baseDir) {
   if (typeof host.userHome?.list !== "function") return null
   const safeBase = sanitizeRelDir(baseDir) || "云盘影视"
@@ -283,49 +356,37 @@ function scanDiskStrmInventory(baseDir) {
 
   const strmFiles = new Map()
   const folderGroups = new Map()
-  const addStrm = (folderPath, entry) => {
-    const rel = normalizeRelPath(entry.path || `${folderPath}/${entry.name}`)
-    const info = {
-      path: rel,
-      name: String(entry.name || rel.split("/").pop() || ""),
-      folderPath,
-      modifiedAt: Number(entry.modifiedAt || 0),
-    }
-    strmFiles.set(rel, info)
-    if (!folderGroups.has(folderPath)) folderGroups.set(folderPath, [])
-    folderGroups.get(folderPath).push(info)
-  }
+  const MAX_SCAN_DEPTH = 5
+  const queue = [{ dir: safeBase, entries: topEntries, depth: 0 }]
 
-  for (const entry of topEntries) {
-    const entryPath = normalizeRelPath(entry?.path || `${safeBase}/${entry?.name || ""}`)
-    if (!entry?.name) continue
-    if (!entry.isDir) {
-      if (entry.name.toLowerCase().endsWith(".strm")) addStrm(safeBase, { ...entry, path: entryPath })
-      continue
-    }
-    let children = []
-    try {
-      children = host.userHome.list(entryPath) || []
-    } catch {
-      children = []
-    }
-    for (const child of children) {
-      const childPath = normalizeRelPath(child?.path || `${entryPath}/${child?.name || ""}`)
-      if (!child?.name) continue
-      if (!child.isDir) {
-        if (child.name.toLowerCase().endsWith(".strm")) addStrm(entryPath, { ...child, path: childPath })
-      } else {
-        let subChildren = []
-        try {
-          subChildren = host.userHome.list(childPath) || []
-        } catch {
-          subChildren = []
-        }
-        for (const grand of subChildren) {
-          if (grand?.name && !grand.isDir && grand.name.toLowerCase().endsWith(".strm")) {
-            const grandPath = normalizeRelPath(grand.path || `${childPath}/${grand.name}`)
-            addStrm(entryPath, { ...grand, path: grandPath })
+  while (queue.length > 0) {
+    const current = queue.shift()
+    for (const entry of current.entries || []) {
+      const name = String(entry?.name || "").trim()
+      if (!name || name.startsWith(".")) continue
+      const entryPath = normalizeRelPath(entry?.path || `${current.dir}/${name}`)
+      if (!entry.isDir) {
+        if (name.toLowerCase().endsWith(".strm")) {
+          const folderPath = extractTopFolderUnderBase(entryPath, safeBase)
+          const info = {
+            path: entryPath,
+            name,
+            folderPath,
+            modifiedAt: Number(entry.modifiedAt || 0),
           }
+          strmFiles.set(entryPath, info)
+          if (!folderGroups.has(folderPath)) folderGroups.set(folderPath, [])
+          folderGroups.get(folderPath).push(info)
+        }
+      } else if (current.depth < MAX_SCAN_DEPTH) {
+        let children = []
+        try {
+          children = host.userHome.list(entryPath) || []
+        } catch {
+          children = []
+        }
+        if (Array.isArray(children) && children.length > 0) {
+          queue.push({ dir: entryPath, entries: children, depth: current.depth + 1 })
         }
       }
     }
@@ -342,22 +403,6 @@ function parseFolderDisplayMeta(folderName) {
   const year = yearMatch ? Number(yearMatch[1]) : 0
   const title = withoutTmdb.replace(/\s*\(\d{4}\)\s*$/, "").trim() || raw
   return { title, year, tmdbId }
-}
-
-function extractTopFolderUnderBase(strmPath, baseDir) {
-  const safeBase = normalizeRelPath(sanitizeRelDir(baseDir) || "云盘影视")
-  const norm = normalizeRelPath(strmPath)
-  if (!norm) return safeBase
-  if (norm.startsWith(`${safeBase}/`)) {
-    const rest = norm.slice(safeBase.length + 1)
-    const parts = rest.split("/").filter(Boolean)
-    if (parts.length >= 2) {
-      return `${safeBase}/${parts[0]}`
-    }
-    return safeBase
-  }
-  const parts = norm.split("/").filter(Boolean)
-  return parts.length >= 2 ? parts.slice(0, -1).join("/") : norm
 }
 
 function extractSeasonsFromFiles(files) {
@@ -574,14 +619,36 @@ function buildImportedDriveMediaCatalog(reconciledList) {
   return [...byKey.values()]
 }
 
+function isRecordVisibleForCurrentAccounts(rec, activeAccountsByProvider) {
+  if (!rec || typeof rec !== "object") return false
+  if (rec.hiddenByAccountSwitch) return false
+  const prov = String(rec.provider || "").trim()
+  if (!prov || !isSupportedProvider(prov)) return true
+  const recAccId = String(rec.accountId || "").trim()
+  const curAcc = activeAccountsByProvider.get(prov) || null
+  if (!recAccId) {
+    // Legacy records without accountId remain visible unless the provider was explicitly logged out
+    // after account visibility tracking ran (which sets hiddenByAccountSwitch = true).
+    return true
+  }
+  if (!curAcc) return false
+  return isRecordOwnedByAccount(rec, prov, curAcc)
+}
+
 function getReconciledTransferredList(settings) {
   const rawRecords = listRawTransferredRecords()
+  const activeAccountsByProvider = new Map(
+    PROVIDERS.map((p) => [p, getProviderAccount(p)])
+  )
   const inventory = scanDiskStrmInventory(settings.strmBaseDir)
 
   if (!inventory) {
     if (typeof host.userHome?.stat === "function") {
       const kept = []
       for (const rec of rawRecords) {
+        if (!isRecordVisibleForCurrentAccounts(rec, activeAccountsByProvider)) {
+          continue
+        }
         const liveFiles = (rec.files || []).filter((f) => {
           try {
             return Boolean(host.userHome.stat(f.strmPath))
@@ -603,7 +670,10 @@ function getReconciledTransferredList(settings) {
       }
       return hydrateItemsWithHostMedia(kept, settings.strmBaseDir)
     }
-    return hydrateItemsWithHostMedia(rawRecords, settings.strmBaseDir)
+    return hydrateItemsWithHostMedia(
+      rawRecords.filter((rec) => isRecordVisibleForCurrentAccounts(rec, activeAccountsByProvider)),
+      settings.strmBaseDir
+    )
   }
 
   const coveredPaths = new Set()
@@ -611,6 +681,12 @@ function getReconciledTransferredList(settings) {
 
   for (const rec of rawRecords) {
     const recFiles = Array.isArray(rec.files) ? rec.files : []
+    if (!isRecordVisibleForCurrentAccounts(rec, activeAccountsByProvider)) {
+      for (const f of recFiles) {
+        if (f?.strmPath) coveredPaths.add(normalizeRelPath(f.strmPath))
+      }
+      continue
+    }
     const liveFiles = recFiles.filter((f) => inventory.strmFiles.has(normalizeRelPath(f?.strmPath)))
     if (liveFiles.length === 0) {
       removeTransferredRecordKv(rec.id)
@@ -630,7 +706,7 @@ function getReconciledTransferredList(settings) {
     const uncovered = strmList.filter((s) => !coveredPaths.has(s.path))
     if (uncovered.length === 0) continue
 
-    let detectedProvider = ""
+    let detectedProvider = detectProviderFromRelPath(folderPath, settings.strmBaseDir)
     const diskFiles = uncovered.map((s) => {
       let fid = ""
       if (typeof host.userHome?.read === "function") {
@@ -709,13 +785,16 @@ function ensureAndScanCloudLibrary(settings) {
   }
 }
 
-function findLiveLocalTransferredRecord(provider, shareId, settings) {
+function findLiveLocalTransferredRecord(provider, shareId, settings, currentAccount = null) {
   const wantKey = canonicalShareKey(provider, shareId)
   if (!wantKey) return null
+  const activeAcc = currentAccount || getProviderAccount(provider)
   const rawRecords = listRawTransferredRecords()
   let inventory = null
   for (const rec of rawRecords) {
+    if (rec?.hiddenByAccountSwitch) continue
     if (canonicalShareKey(rec?.provider, rec?.shareId) !== wantKey) continue
+    if (rec?.accountId && activeAcc && !isRecordOwnedByAccount(rec, provider, activeAcc)) continue
     const files = Array.isArray(rec.files) ? rec.files : []
     if (files.length === 0) continue
     let liveFiles = []
@@ -915,6 +994,7 @@ function writeStrmEntry(provider, settings, { mediaType, title, year, tmdbId, se
   const target = ensureUniqueVariantTarget(
     {
       baseDir: settings.strmBaseDir,
+      provider,
       mediaType,
       title,
       year,
@@ -933,7 +1013,12 @@ function writeStrmEntry(provider, settings, { mediaType, title, year, tmdbId, se
   )
   ensureUserHomeDir(target.dir)
   host.userHome.write(target.path, signedUrl + "\n")
-  return { fid: video.fid, filename: video.filename, strmPath: target.path }
+  return {
+    fid: video.fid,
+    filename: video.filename,
+    strmPath: target.path,
+    streamSuffix: target.streamSuffix,
+  }
 }
 
 function writeMovieCollection(provider, settings, shareTitle, cleanedHint, videos, checkCancelled, usedPaths, onFileWritten) {
@@ -1460,6 +1545,228 @@ function scanCoveringLibrary(settings) {
   return covering
 }
 
+function triggerCloudLibraryRescan(settings) {
+  try {
+    return Boolean(scanCoveringLibrary(settings))
+  } catch {
+    // fallback below
+  }
+  try {
+    return Boolean(ensureAndScanCloudLibrary(settings))
+  } catch (err) {
+    host.log.warn("cloud library rescan failed", { error: String(err?.message || err) })
+    return false
+  }
+}
+
+function deriveStreamSuffixFromEntry(fileEntry) {
+  if (fileEntry?.streamSuffix) return String(fileEntry.streamSuffix)
+  const strmName = String(fileEntry?.strmPath || "").split("/").pop() || "video.strm"
+  const stem = fileStem(strmName) || "video"
+  const ext = fileExt(fileEntry?.filename || "") || ".mkv"
+  return `${stem}${ext}`
+}
+
+function readPluginStrmIfProviderMatches(relPath, wantProvider) {
+  if (typeof host.userHome?.read !== "function") return { exists: true, matches: true, content: "" }
+  try {
+    const content = host.userHome.read(relPath)
+    const parsed = parseStrmSignedParams(content)
+    if (!parsed) return { exists: true, matches: false, content: "" }
+    const isOurs = Boolean(parsed.url?.includes("/plugins/cloud/") && parsed.provider === wantProvider)
+    return { exists: true, matches: isOurs, content: String(content || "") }
+  } catch {
+    return { exists: false, matches: false, content: "" }
+  }
+}
+
+function reconcileProviderAccountVisibility(provider, prevAccount, nextAccount) {
+  if (!isSupportedProvider(provider)) return { hiddenFiles: 0, restoredFiles: 0, scanned: false }
+  const settings = normalizeSettings(host.settings.all())
+  const base = normalizeRelPath(settings.strmBaseDir)
+  const inBase = (rel) => rel.startsWith(`${base}/`) && rel.toLowerCase().endsWith(".strm") && !rel.includes("..")
+
+  const hasPrev = Boolean(prevAccount && (prevAccount.cookie || prevAccount.accessToken || prevAccount.refreshToken))
+  const hasNext = Boolean(nextAccount && (nextAccount.cookie || nextAccount.accessToken || nextAccount.refreshToken))
+  const sameAcc = hasPrev && hasNext && isSameProviderAccount(provider, prevAccount, nextAccount)
+  const prevId = hasPrev ? resolveAccountIdentity(provider, prevAccount) || `${provider}:legacy` : ""
+  const nextId = hasNext ? resolveAccountIdentity(provider, nextAccount) : ""
+
+  let hiddenFiles = 0
+  let restoredFiles = 0
+  const records = listRawTransferredRecords()
+  const knownProviderPaths = new Set()
+
+  for (const rec of records) {
+    if (String(rec?.provider || "") !== provider) continue
+    for (const f of Array.isArray(rec.files) ? rec.files : []) {
+      const rel = normalizeRelPath(f?.strmPath)
+      if (rel) knownProviderPaths.add(rel)
+    }
+  }
+
+  // 1. Hide active records & disk orphan .strm belonging to the outgoing account when logging out or switching accounts
+  if (!sameAcc && (hasPrev || !hasNext)) {
+    for (const rec of records) {
+      if (String(rec?.provider || "") !== provider) continue
+      let targetRec = rec
+      if (!targetRec.accountId && !targetRec.hiddenByAccountSwitch && prevId) {
+        targetRec = { ...targetRec, accountId: prevId }
+      }
+      if (hasNext && isRecordOwnedByAccount(targetRec, provider, nextAccount)) {
+        continue
+      }
+      if (targetRec.hiddenByAccountSwitch) {
+        if (targetRec !== rec) saveTransferredRecord(targetRec)
+        continue
+      }
+
+      const updatedFiles = []
+      for (const f of Array.isArray(targetRec.files) ? targetRec.files : []) {
+        const rel = normalizeRelPath(f?.strmPath)
+        let nextFile = { ...f }
+        if (rel && inBase(rel)) {
+          const check = readPluginStrmIfProviderMatches(rel, provider)
+          if (check.exists && check.matches) {
+            if (check.content && !nextFile.strmContent) nextFile.strmContent = check.content
+            try {
+              host.userHome.delete(rel)
+              removeEmptyParents(rel, settings.strmBaseDir)
+              hiddenFiles += 1
+            } catch (err) {
+              host.log.warn("account switch: hide .strm failed", { path: rel, error: String(err?.message || err) })
+            }
+          }
+        }
+        updatedFiles.push(nextFile)
+      }
+      saveTransferredRecord({
+        ...targetRec,
+        accountId: targetRec.accountId || prevId || `${provider}:legacy`,
+        hiddenByAccountSwitch: true,
+        files: updatedFiles,
+      })
+    }
+
+    // Archive any unrecorded orphan plugin .strm on disk for this provider under the outgoing account
+    const inventory = scanDiskStrmInventory(settings.strmBaseDir)
+    if (inventory) {
+      const orphanByFolder = new Map()
+      for (const [rel, info] of inventory.strmFiles.entries()) {
+        if (knownProviderPaths.has(rel) || !inBase(rel)) continue
+        const check = readPluginStrmIfProviderMatches(rel, provider)
+        if (!check.exists || !check.matches) continue
+        const parsed = check.content ? parseStrmSignedParams(check.content) : null
+        if (!orphanByFolder.has(info.folderPath)) orphanByFolder.set(info.folderPath, [])
+        orphanByFolder.get(info.folderPath).push({
+          fid: parsed?.fid || "",
+          filename: info.name,
+          strmPath: rel,
+          strmContent: check.content || "",
+        })
+        try {
+          host.userHome.delete(rel)
+          removeEmptyParents(rel, settings.strmBaseDir)
+          hiddenFiles += 1
+        } catch (err) {
+          host.log.warn("account switch: hide orphan .strm failed", { path: rel, error: String(err?.message || err) })
+        }
+      }
+      const archiveOwnerId = prevId || `${provider}:legacy`
+      for (const [folderPath, files] of orphanByFolder.entries()) {
+        const leafName = folderPath.split("/").pop() || folderPath
+        const meta = parseFolderDisplayMeta(leafName)
+        const orphanId = `orphan:${archiveOwnerId}:${folderPath}`
+        saveTransferredRecord({
+          id: orphanId,
+          mode: "orphan",
+          provider,
+          providerLabel: providerLabel(provider),
+          accountId: archiveOwnerId,
+          hiddenByAccountSwitch: true,
+          shareId: "",
+          title: meta.title,
+          year: meta.year,
+          tmdbId: meta.tmdbId,
+          mediaType: files.some((s) => /\/Season\s+\d+\//i.test(s.strmPath)) ? "tv" : "movie",
+          fileCount: files.length,
+          files,
+          createdAt: Date.now(),
+        })
+      }
+    }
+  }
+
+  // 2. Restore previously hidden records belonging to the newly active account (or upgrade accountId)
+  if (hasNext) {
+    const latestRecords = listRawTransferredRecords()
+    for (const rec of latestRecords) {
+      if (String(rec?.provider || "") !== provider) continue
+      if (!isRecordOwnedByAccount(rec, provider, nextAccount)) continue
+
+      if (!rec.hiddenByAccountSwitch) {
+        if (nextId && rec.accountId !== nextId) {
+          saveTransferredRecord({ ...rec, accountId: nextId })
+        }
+        continue
+      }
+
+      for (const f of Array.isArray(rec.files) ? rec.files : []) {
+        const rel = normalizeRelPath(f?.strmPath)
+        if (!rel || !inBase(rel)) continue
+        const dir = rel.split("/").slice(0, -1).join("/")
+        let content = ""
+        if (f.fid) {
+          const suffix = deriveStreamSuffixFromEntry(f)
+          content =
+            host.serve.signUrl("stream", { provider, fid: f.fid }, { pathSuffix: suffix, permanent: true }) + "\n"
+        } else if (f.strmContent) {
+          content = String(f.strmContent).endsWith("\n") ? String(f.strmContent) : `${f.strmContent}\n`
+        }
+        if (!content) continue
+        try {
+          if (dir) ensureUserHomeDir(dir)
+          host.userHome.write(rel, content)
+          restoredFiles += 1
+        } catch (err) {
+          host.log.warn("account switch: restore .strm failed", { path: rel, error: String(err?.message || err) })
+        }
+      }
+
+      saveTransferredRecord({
+        ...rec,
+        ...(nextId ? { accountId: nextId } : {}),
+        hiddenByAccountSwitch: false,
+      })
+    }
+  }
+
+  let scanned = false
+  if (hiddenFiles > 0 || restoredFiles > 0) {
+    scanned = triggerCloudLibraryRescan(settings)
+  }
+  return { hiddenFiles, restoredFiles, scanned }
+}
+
+function fidRemapKvKey(provider, accountId, oldFid) {
+  return `${KV_FID_REMAP_PREFIX}${provider}:${accountId || "default"}:${oldFid}`
+}
+
+function readFidRemap(provider, accountId, oldFid) {
+  const val = readUserKv(fidRemapKvKey(provider, accountId, oldFid), null)
+  return val && typeof val === "string" ? val : ""
+}
+
+function writeFidRemap(provider, accountId, oldFid, newFid) {
+  if (!oldFid || !newFid || oldFid === newFid) return
+  writeUserKv(fidRemapKvKey(provider, accountId, oldFid), String(newFid))
+}
+
+function deleteFidRemap(provider, accountId, oldFid) {
+  if (!oldFid) return
+  deleteUserKv(fidRemapKvKey(provider, accountId, oldFid))
+}
+
 // Called by the host before the plugin is uninstalled, once per user that has plugin data.
 // Removes every .strm this plugin generated for the user (recorded transfers plus signed .strm
 // found on disk), drops the transfer records, then rescans the covering library so the scanner
@@ -1495,6 +1802,16 @@ function cleanupOnUninstall() {
   }
   for (const rec of records) {
     if (rec?.id) removeTransferredRecordKv(rec.id)
+  }
+  if (typeof host.kv?.list === "function") {
+    try {
+      const remaps = host.kv.list({ scope: "user", prefix: KV_FID_REMAP_PREFIX, limit: 200 })
+      for (const entry of remaps?.items || []) {
+        if (entry?.key) deleteUserKv(entry.key)
+      }
+    } catch {
+      // ignore
+    }
   }
 
   let scanned = false
@@ -1559,7 +1876,10 @@ export default {
       else return { status: "error", message: "不支持的扫码协议" }
 
       if (res.status === "confirmed" && res.account) {
+        const prevAcc = getProviderAccount(session.provider)
         const status = saveAccount(session.provider, res.account)
+        const nextAcc = getProviderAccount(session.provider)
+        reconcileProviderAccountVisibility(session.provider, prevAcc, nextAcc)
         deleteUserKv(`${KV_QR_PREFIX}${sessionId}`)
         return { status: "confirmed", message: res.message, account: status, accounts: getAccountStatuses() }
       }
@@ -1575,16 +1895,22 @@ export default {
       const refreshToken = String(payload?.refreshToken || "").trim()
       if (!isSupportedProvider(provider)) throw new Error(`不支持的网盘类型: ${provider}`)
 
+      const prevAcc = getProviderAccount(provider)
       let account
       if (provider === "quark") account = await verifyQuarkCookie(credential)
       else if (provider === "115") account = await verifyPan115Cookie(credential)
       else account = await verifyGuangyaToken(credential, refreshToken)
       const saved = saveAccount(provider, account)
+      const nextAcc = getProviderAccount(provider)
+      reconcileProviderAccountVisibility(provider, prevAcc, nextAcc)
       return { ...saved, accounts: getAccountStatuses() }
     },
 
     async logoutAccount(payload) {
-      removeProviderAccount(String(payload?.provider || "").trim())
+      const provider = String(payload?.provider || "").trim()
+      const prevAcc = getProviderAccount(provider)
+      removeProviderAccount(provider)
+      reconcileProviderAccountVisibility(provider, prevAcc, null)
       return { ok: true, accounts: getAccountStatuses() }
     },
 
@@ -1640,13 +1966,20 @@ export default {
       // Direct share link pasted into search box -> synthesize a ready-to-import poster card.
       const directShare = parseShareLink(rawKeyword)
       if (directShare) {
+        const directDriveCounts = {
+          all: 1,
+          quark: directShare.provider === "quark" ? 1 : 0,
+          "115": directShare.provider === "115" ? 1 : 0,
+          guangya: directShare.provider === "guangya" ? 1 : 0,
+        }
         if (driveFilter !== "all" && driveFilter !== directShare.provider) {
           return {
             items: [],
             ...(importedMedia !== undefined ? { importedMedia } : {}),
-            total: 0,
+            total: 1,
             hasMore: false,
             nextCursor: null,
+            driveCounts: directDriveCounts,
             accounts,
             activeJobs,
           }
@@ -1879,7 +2212,7 @@ export default {
         let preloadedVideos = []
 
         if (!targetDirId) {
-          const existingLocal = findLiveLocalTransferredRecord(input.provider, input.shareId, settings)
+          const existingLocal = findLiveLocalTransferredRecord(input.provider, input.shareId, settings, account)
           if (existingLocal) {
             report(80, "检测到本地已有片源，正在恢复云盘媒体库索引...", {
               stage: "scanning_library",
@@ -1891,8 +2224,12 @@ export default {
             } catch (err) {
               host.log.warn("ensureAndScan failed", { error: String(err?.message || err) })
             }
+            const activeAccountId = resolveAccountIdentity(input.provider, getProviderAccount(input.provider) || account)
             const refreshedRecord = {
               ...existingLocal,
+              ...(activeAccountId ? { accountId: activeAccountId } : {}),
+              ...(input.password && !existingLocal.password ? { password: String(input.password) } : {}),
+              ...(input.rawUrl && !existingLocal.rawUrl ? { rawUrl: String(input.rawUrl) } : {}),
               libraryId: libraryId || Number(existingLocal.libraryId || 0),
               createdAt: existingLocal.createdAt || Date.now(),
             }
@@ -1907,97 +2244,32 @@ export default {
           }
         }
 
-        if (!targetDirId) {
-          report(10, `正在转存到${providerLabel(input.provider)}...`, {
-            stage: "transferring",
-            provider: input.provider,
-            shareId: input.shareId,
-          })
-          let transferRes
-          try {
-            if (input.provider === "quark") {
-              transferRes = await transferQuarkShare(account, {
-                shareId: input.shareId,
-                password: input.password,
-                rootDirName: settings.transferRootDir,
-                title: input.title,
-              })
-              targetDirId = String(transferRes.targetDirFid || "")
-              if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
-                patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName })
-              }
-            } else if (input.provider === "115") {
-              transferRes = await transferPan115Share(account, {
-                shareId: input.shareId,
-                password: input.password,
-                rootDirName: settings.transferRootDir,
-                title: input.title,
-              })
-              targetDirId = String(transferRes.targetDirId || "")
-              if (transferRes.rootCid && (account.transferRootCid !== transferRes.rootCid || account.transferRootName !== transferRes.rootDirName)) {
-                patchAccount("115", { transferRootCid: transferRes.rootCid, transferRootName: transferRes.rootDirName })
-              }
-            } else if (input.provider === "guangya") {
-              const prevToken = account.accessToken
-              transferRes = await transferGuangyaShare(account, {
-                shareId: input.shareId,
-                password: input.password,
-                rootDirName: settings.transferRootDir,
-                title: input.title,
-              })
-              targetDirId = String(transferRes.targetDirId || "")
-              const patch = {}
-              if (account.accessToken !== prevToken) {
-                patch.accessToken = account.accessToken
-                patch.refreshToken = account.refreshToken
-                patch.updatedAt = account.updatedAt || Date.now()
-              }
-              if (transferRes.rootId && (account.transferRootId !== transferRes.rootId || account.transferRootName !== transferRes.rootDirName)) {
-                patch.transferRootId = transferRes.rootId
-                patch.transferRootName = transferRes.rootDirName
-              }
-              if (Object.keys(patch).length > 0) patchAccount("guangya", patch)
-            } else {
-              throw new Error("该网盘暂未启用转存协议")
-            }
-          } catch (err) {
-            const msg = String(err?.message || err)
-            if (shouldMarkDeadLinkOnError(msg)) markShareDeadLink(input.provider, input.shareId, msg)
-            throw err
-          }
-          shareTitle = input.title || transferRes.shareTitle || ""
-          preloadedVideos = Array.isArray(transferRes.existingVideos) ? transferRes.existingVideos : []
-        }
+        const transferOutcome = await executeProviderShareTransferAndList({
+          provider: input.provider,
+          account,
+          settings,
+          shareId: input.shareId,
+          password: input.password,
+          title: input.title,
+          resumeTargetDirId: targetDirId,
+          resumeShareTitle: shareTitle,
+          preloadedVideos,
+          checkCancelled,
+          report,
+        })
+        targetDirId = transferOutcome.targetDirId
+        shareTitle = transferOutcome.shareTitle
+        const videos = transferOutcome.videos
 
         checkCancelled()
-        report(35, "网盘转存完成，正在扫描视频文件...", { stage: "transferred", targetDirId, shareTitle })
-
-        let videos = preloadedVideos
-        if (videos.length === 0) {
-          host.sleep(input.provider === "115" ? 600 : 300)
-          if (input.provider === "quark") {
-            videos = await listQuarkVideosRecursive(account, targetDirId)
-          } else if (input.provider === "115") {
-            let allFiles = []
-            for (let attempt = 0; attempt <= 3; attempt++) {
-              checkCancelled()
-              allFiles = await listPan115FilesRecursive(account, targetDirId)
-              videos = filterVideoFiles(allFiles)
-              if (videos.length > 0) break
-              if (attempt < 3) {
-                report(45 + attempt * 5, "正在等待 115 目录同步...")
-                host.sleep(900 + attempt * 500)
-              }
-            }
-            if (videos.length === 0) throw new Error(classifyPan115NonVideoError(allFiles))
-          } else if (input.provider === "guangya") {
-            videos = await listGuangyaVideosRecursive(account, targetDirId)
-          }
-        }
-        if (videos.length === 0) throw new Error("转存目录中未找到可播放的视频文件")
+        report(58, "正在校验网盘播放直链可用性...", { stage: "preflight_stream", videoCount: videos.length })
+        await preflightVerifyTransferredVideos(input.provider, videos)
 
         checkCancelled()
-        report(65, `找到 ${videos.length} 个视频，正在匹配 TMDB 并生成 .strm...`, { stage: "writing_strm", videoCount: videos.length })
+        report(65, `找到 ${videos.length} 个视频，正在匹配元数据并生成 .strm...`, {
+          stage: "writing_strm",
+          videoCount: videos.length,
+        })
 
         const usedPaths = new Set()
         let writtenCount = 0
@@ -2016,12 +2288,17 @@ export default {
           host.log.warn("ensureAndScan failed", { error: String(err?.message || err) })
         }
 
+        const latestAccount = getProviderAccount(input.provider) || account
+        const accountId = resolveAccountIdentity(input.provider, latestAccount)
         const record = {
           id: jobRunId,
           mode: "share",
           provider: input.provider,
           providerLabel: providerLabel(input.provider),
+          ...(accountId ? { accountId } : {}),
           shareId: input.shareId,
+          ...(input.password ? { password: String(input.password) } : {}),
+          ...(input.rawUrl ? { rawUrl: String(input.rawUrl) } : {}),
           title: writeOutcome.title || shareTitle,
           year: writeOutcome.year,
           tmdbId: writeOutcome.tmdbId,
@@ -2048,25 +2325,29 @@ export default {
       const provider = String(req.query?.provider || "").trim()
       const fid = String(req.query?.fid || "").trim()
       if (!provider || !fid) return { kind: "body", status: 400, contentType: "text/plain", body: "missing provider or fid" }
+      if (!isSupportedProvider(provider)) {
+        return { kind: "body", status: 400, contentType: "text/plain", body: "unsupported provider" }
+      }
 
       const account = getProviderAccount(provider)
       if (!account) return { kind: "body", status: 401, contentType: "text/plain", body: "cloud account not logged in" }
 
       const clientUA = req.headers?.["user-agent"] || req.headers?.["User-Agent"] || ""
-      let streamInfo
-      if (provider === "quark") streamInfo = await getQuarkDownloadUrl(account, fid)
-      else if (provider === "115") streamInfo = await getPan115DownloadUrl(account, fid, clientUA)
-      else if (provider === "guangya") streamInfo = await getGuangyaDownloadUrl(account, fid)
-      else return { kind: "body", status: 400, contentType: "text/plain", body: "unsupported provider" }
+      const acctId = resolveAccountIdentity(provider, account)
+      const remappedFid = readFidRemap(provider, acctId, fid)
+      const candidateFid = remappedFid || fid
 
-      if (streamInfo.updatedCookie && streamInfo.updatedCookie !== account.cookie) {
-        patchAccount(provider, { cookie: streamInfo.updatedCookie, updatedAt: Date.now() })
-      } else if (streamInfo.updatedAccount) {
-        patchAccount(provider, {
-          accessToken: streamInfo.updatedAccount.accessToken,
-          refreshToken: streamInfo.updatedAccount.refreshToken,
-          updatedAt: streamInfo.updatedAccount.updatedAt || Date.now(),
-        })
+      let streamInfo
+      try {
+        streamInfo = await resolveProviderStreamInfo(provider, account, candidateFid, clientUA)
+      } catch (err) {
+        if (!isCloudFileMissingError(err)) {
+          throw err
+        }
+        if (remappedFid) {
+          deleteFidRemap(provider, acctId, fid)
+        }
+        streamInfo = await healDeletedCloudStreamFile(provider, getProviderAccount(provider) || account, fid, clientUA)
       }
 
       const settings = normalizeSettings(host.settings.all())
@@ -2076,4 +2357,311 @@ export default {
       return { kind: "redirect", url: streamInfo.url }
     },
   },
+}
+
+const RE_CLOUD_FILE_MISSING =
+  /file\s*not\s*found|文件不存在|资源不存在|目标不存在|目录不存在|已删除|已被删除|文件已失效|not\s*exist|invalid\s*pickcode/i
+const RE_CLOUD_NON_MISSING_GUARD =
+  /cookie|token|未登录|登录|空间不足|容量|大小超过限制|开通会员|非会员|401|403|429|频繁|限流/i
+
+function isCloudFileMissingError(err) {
+  const msg = String(err?.message || err || "").trim()
+  if (!msg || RE_CLOUD_NON_MISSING_GUARD.test(msg)) return false
+  return RE_CLOUD_FILE_MISSING.test(msg)
+}
+
+async function resolveProviderStreamInfo(provider, account, fid, clientUA = "") {
+  let streamInfo
+  if (provider === "quark") streamInfo = await getQuarkDownloadUrl(account, fid)
+  else if (provider === "115") streamInfo = await getPan115DownloadUrl(account, fid, clientUA)
+  else if (provider === "guangya") streamInfo = await getGuangyaDownloadUrl(account, fid)
+  else throw new Error(`不支持的网盘类型: ${provider}`)
+
+  if (streamInfo.updatedCookie && streamInfo.updatedCookie !== account.cookie) {
+    patchAccount(provider, { cookie: streamInfo.updatedCookie, updatedAt: Date.now() })
+  } else if (streamInfo.updatedAccount) {
+    patchAccount(provider, {
+      accessToken: streamInfo.updatedAccount.accessToken,
+      refreshToken: streamInfo.updatedAccount.refreshToken,
+      updatedAt: streamInfo.updatedAccount.updatedAt || Date.now(),
+    })
+  }
+  return streamInfo
+}
+
+async function preflightVerifyTransferredVideos(provider, videos) {
+  if (!Array.isArray(videos) || videos.length === 0) return
+  let probeVideo = videos[0]
+  let maxSize = Number(probeVideo?.size || 0)
+  for (const v of videos) {
+    const sz = Number(v?.size || 0)
+    if (sz > maxSize && v?.fid) {
+      maxSize = sz
+      probeVideo = v
+    }
+  }
+  if (!probeVideo?.fid) return
+  const latestAcc = getProviderAccount(provider)
+  if (!latestAcc) throw new Error(`账号未登录: ${providerLabel(provider)}`)
+  await resolveProviderStreamInfo(provider, latestAcc, probeVideo.fid, "")
+}
+
+async function executeProviderShareTransferAndList({
+  provider,
+  account,
+  settings,
+  shareId,
+  password = "",
+  title = "",
+  resumeTargetDirId = "",
+  resumeShareTitle = "",
+  preloadedVideos = [],
+  checkCancelled = () => {},
+  report = () => {},
+}) {
+  let targetDirId = String(resumeTargetDirId || "")
+  let shareTitle = String(title || resumeShareTitle || "")
+  let videos = Array.isArray(preloadedVideos) ? preloadedVideos : []
+
+  if (!targetDirId) {
+    report(10, `正在转存到${providerLabel(provider)}...`, {
+      stage: "transferring",
+      provider,
+      shareId,
+    })
+    let transferRes
+    try {
+      if (provider === "quark") {
+        transferRes = await transferQuarkShare(account, {
+          shareId,
+          password,
+          rootDirName: settings.transferRootDir,
+          title,
+        })
+        targetDirId = String(transferRes.targetDirFid || "")
+        if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
+          patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName })
+        }
+      } else if (provider === "115") {
+        transferRes = await transferPan115Share(account, {
+          shareId,
+          password,
+          rootDirName: settings.transferRootDir,
+          title,
+        })
+        targetDirId = String(transferRes.targetDirId || "")
+        if (transferRes.rootCid && (account.transferRootCid !== transferRes.rootCid || account.transferRootName !== transferRes.rootDirName)) {
+          patchAccount("115", { transferRootCid: transferRes.rootCid, transferRootName: transferRes.rootDirName })
+        }
+      } else if (provider === "guangya") {
+        const prevToken = account.accessToken
+        transferRes = await transferGuangyaShare(account, {
+          shareId,
+          password,
+          rootDirName: settings.transferRootDir,
+          title,
+        })
+        targetDirId = String(transferRes.targetDirId || "")
+        const patch = {}
+        if (account.accessToken !== prevToken) {
+          patch.accessToken = account.accessToken
+          patch.refreshToken = account.refreshToken
+          patch.updatedAt = account.updatedAt || Date.now()
+        }
+        if (transferRes.rootId && (account.transferRootId !== transferRes.rootId || account.transferRootName !== transferRes.rootDirName)) {
+          patch.transferRootId = transferRes.rootId
+          patch.transferRootName = transferRes.rootDirName
+        }
+        if (Object.keys(patch).length > 0) patchAccount("guangya", patch)
+      } else {
+        throw new Error("该网盘暂未启用转存协议")
+      }
+    } catch (err) {
+      const msg = String(err?.message || err)
+      if (shouldMarkDeadLinkOnError(msg)) markShareDeadLink(provider, shareId, msg)
+      throw err
+    }
+    shareTitle = title || transferRes.shareTitle || ""
+    videos = Array.isArray(transferRes.existingVideos) ? transferRes.existingVideos : []
+  }
+
+  checkCancelled()
+  report(35, "网盘转存完成，正在扫描视频文件...", { stage: "transferred", targetDirId, shareTitle })
+
+  const latestAcc = getProviderAccount(provider) || account
+  if (videos.length === 0) {
+    if (typeof host.sleep === "function") host.sleep(provider === "115" ? 600 : 300)
+    if (provider === "quark") {
+      videos = await listQuarkVideosRecursive(latestAcc, targetDirId)
+    } else if (provider === "115") {
+      let allFiles = []
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        checkCancelled()
+        allFiles = await listPan115FilesRecursive(latestAcc, targetDirId)
+        videos = filterVideoFiles(allFiles)
+        if (videos.length > 0) break
+        if (attempt < 3) {
+          report(45 + attempt * 5, "正在等待 115 目录同步...")
+          if (typeof host.sleep === "function") host.sleep(900 + attempt * 500)
+        }
+      }
+      if (videos.length === 0) throw new Error(classifyPan115NonVideoError(allFiles))
+    } else if (provider === "guangya") {
+      videos = await listGuangyaVideosRecursive(latestAcc, targetDirId)
+    }
+  }
+  if (videos.length === 0) throw new Error("转存目录中未找到可播放的视频文件")
+
+  return { targetDirId, shareTitle, videos }
+}
+
+function matchTransferredFilesToFreshVideos(recFiles, freshVideos) {
+  const pairs = []
+  const usedIdx = new Set()
+
+  const tryClaim = (predicate) => {
+    for (let i = 0; i < freshVideos.length; i++) {
+      if (usedIdx.has(i)) continue
+      if (predicate(freshVideos[i])) {
+        usedIdx.add(i)
+        return freshVideos[i]
+      }
+    }
+    return null
+  }
+
+  if (recFiles.length === 1 && freshVideos.length === 1) {
+    return [{ fileEntry: recFiles[0], freshVideo: freshVideos[0] }]
+  }
+
+  // Pass 1: exact filename match
+  const unmatched = []
+  for (const f of recFiles) {
+    const wantName = String(f?.filename || "").trim().toLowerCase()
+    const hit = wantName ? tryClaim((v) => String(v?.filename || "").trim().toLowerCase() === wantName) : null
+    if (hit) pairs.push({ fileEntry: f, freshVideo: hit })
+    else unmatched.push(f)
+  }
+
+  // Pass 2: stem or SxxExx match
+  for (const f of unmatched) {
+    const wantStem = fileStem(f?.filename || "").trim().toLowerCase()
+    let hit = wantStem ? tryClaim((v) => fileStem(v?.filename || "").trim().toLowerCase() === wantStem) : null
+    if (!hit) {
+      const seWant = extractSeasonEpisodeClassified(f?.filename || f?.strmPath || "", "")
+      if (seWant.episode > 0) {
+        const sWant = seWant.season || 1
+        hit = tryClaim((v) => {
+          const seCand = extractSeasonEpisodeClassified(v?.filename || "", v?.relDir || "")
+          return seCand.episode === seWant.episode && (seCand.season || 1) === sWant
+        })
+      }
+    }
+    if (hit) pairs.push({ fileEntry: f, freshVideo: hit })
+  }
+
+  return pairs
+}
+
+async function healDeletedCloudStreamFile(provider, account, requestedFid, clientUA = "") {
+  const settings = normalizeSettings(host.settings.all())
+  const acctId = resolveAccountIdentity(provider, account)
+  const records = listRawTransferredRecords()
+
+  let matchedRecord = null
+  let matchedFileEntry = null
+  for (const rec of records) {
+    if (rec?.hiddenByAccountSwitch) continue
+    if (String(rec?.provider || "") !== provider) continue
+    if (rec?.accountId && !isRecordOwnedByAccount(rec, provider, account)) continue
+    if (!rec?.shareId) continue
+    const files = Array.isArray(rec.files) ? rec.files : []
+    const hit = files.find(
+      (f) =>
+        String(f?.fid || "") === requestedFid ||
+        (Array.isArray(f?.prevFids) && f.prevFids.includes(requestedFid))
+    )
+    if (hit) {
+      matchedRecord = rec
+      matchedFileEntry = hit
+      break
+    }
+  }
+
+  if (!matchedRecord || !matchedFileEntry) {
+    throw new Error(`${providerLabel(provider)}中的转存文件已被删除且无分享源记录，请重新搜索转存后再播放`)
+  }
+
+  host.log.info("self-healing deleted cloud file via share re-transfer", {
+    provider,
+    shareId: matchedRecord.shareId,
+    requestedFid,
+  })
+
+  const { videos } = await executeProviderShareTransferAndList({
+    provider,
+    account,
+    settings,
+    shareId: matchedRecord.shareId,
+    password: matchedRecord.password || "",
+    title: matchedRecord.title || "",
+  })
+
+  const recFiles = Array.isArray(matchedRecord.files) ? matchedRecord.files : []
+  const pairs = matchTransferredFilesToFreshVideos(recFiles, videos)
+  const newFidByEntry = new Map()
+  let targetNewFid = ""
+
+  for (const { fileEntry, freshVideo } of pairs) {
+    const newFid = String(freshVideo?.fid || "").trim()
+    if (!newFid) continue
+    newFidByEntry.set(fileEntry, newFid)
+    if (fileEntry.fid) writeFidRemap(provider, acctId, fileEntry.fid, newFid)
+    for (const old of fileEntry.prevFids || []) {
+      writeFidRemap(provider, acctId, old, newFid)
+    }
+    if (fileEntry === matchedFileEntry) {
+      targetNewFid = newFid
+      writeFidRemap(provider, acctId, requestedFid, newFid)
+    }
+  }
+
+  if (!targetNewFid) {
+    throw new Error(`自动补转存完成，但未在分享中找到对应视频文件 (${matchedFileEntry.filename || requestedFid})`)
+  }
+
+  const updatedFiles = recFiles.map((f) => {
+    const newFid = newFidByEntry.get(f)
+    if (!newFid || newFid === f.fid) return f
+    const prevFids = [...new Set([...(Array.isArray(f.prevFids) ? f.prevFids : []), f.fid].filter(Boolean))]
+    const rel = normalizeRelPath(f.strmPath)
+    if (rel) {
+      try {
+        const exists =
+          typeof host.userHome?.stat === "function" ? Boolean(host.userHome.stat(rel)) : true
+        if (exists) {
+          const suffix = deriveStreamSuffixFromEntry(f)
+          const signedUrl = host.serve.signUrl(
+            "stream",
+            { provider, fid: newFid },
+            { pathSuffix: suffix, permanent: true }
+          )
+          host.userHome.write(rel, signedUrl + "\n")
+        }
+      } catch {
+        // best-effort .strm refresh; fidremap KV already covers immediate & future playback
+      }
+    }
+    return { ...f, fid: newFid, prevFids }
+  })
+
+  const latestAcc = getProviderAccount(provider) || account
+  const latestAccId = resolveAccountIdentity(provider, latestAcc)
+  saveTransferredRecord({
+    ...matchedRecord,
+    ...(latestAccId ? { accountId: latestAccId } : {}),
+    files: updatedFiles,
+  })
+
+  return resolveProviderStreamInfo(provider, latestAcc, targetNewFid, clientUA)
 }

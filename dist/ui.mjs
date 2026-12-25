@@ -85,22 +85,29 @@ function summarizeStage(job) {
   return "准备中 15%";
 }
 var DEAD_LINK_ERROR_RE = /失效|不存在|已取消|已删除|违规|过期|空分享|无视频|未找到视频|404/i;
+var DRIVE_LIMIT_ERROR_RE = /剩余空间不足|空间不足|容量不足|大小超过限制|开通会员|非会员.*限制/i;
 function isDeadLinkErrorMessage(msg) {
   const s = String(msg || "");
   if (!s) return false;
   if (/提取码|密码|登录|cookie|token|401|403|429|限流|频繁|超时/i.test(s)) return false;
   return DEAD_LINK_ERROR_RE.test(s);
 }
+function isDriveLimitErrorMessage(msg) {
+  const s = String(msg || "");
+  if (!s) return false;
+  return DRIVE_LIMIT_ERROR_RE.test(s);
+}
 function formatBytes(bytes) {
   const n = Number(bytes || 0);
-  if (!Number.isFinite(n) || n <= 0) return "";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  if (!Number.isFinite(n) || n <= 0) return "0B";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let v = n;
   let idx = 0;
   while (v >= 1024 && idx < units.length - 1) {
     v /= 1024;
     idx += 1;
   }
+  if (idx === 0) return `${Math.round(v)}B`;
   return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)}${units[idx]}`;
 }
 function formatShortDate(raw) {
@@ -121,11 +128,12 @@ function formatShortDate(raw) {
 function register(ctx) {
   const UI = ctx.ui.components;
   const accountsState = reactive({
-    quark: { loggedIn: false, nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
-    "115": { loggedIn: false, nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
-    guangya: { loggedIn: false, nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 }
+    quark: { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
+    "115": { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
+    guangya: { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 }
   });
   const cardStates = reactive({});
+  const invalidatedDrives = reactive({ quark: false, "115": false, guangya: false });
   const resolvedPosters = reactive({});
   let importedRawEntries = [];
   const importedIndexByDrive = /* @__PURE__ */ new Map();
@@ -254,13 +262,41 @@ function register(ctx) {
     }).catch(() => {
     });
   }
+  function clearDriveImportedState(provider) {
+    const drive = String(provider || "").trim();
+    if (!drive) return;
+    if (Object.prototype.hasOwnProperty.call(invalidatedDrives, drive)) {
+      invalidatedDrives[drive] = true;
+    }
+    const prefix = `${drive}:`;
+    for (const k of Object.keys(cardStates)) {
+      if (k.startsWith(prefix)) {
+        stopPoller(k);
+        delete cardStates[k];
+      }
+    }
+    if (importedRawEntries.length > 0) {
+      const remaining = importedRawEntries.filter((e) => String(e?.provider || "") !== drive);
+      if (remaining.length !== importedRawEntries.length) {
+        rebuildImportedIndex(remaining);
+      }
+    }
+  }
   function syncAccounts(list) {
     if (!Array.isArray(list)) return;
     for (const acc of list) {
       const key = String(acc?.provider || "");
       if (key && Object.prototype.hasOwnProperty.call(accountsState, key)) {
+        const prev = accountsState[key];
+        const nextLoggedIn = Boolean(acc.loggedIn);
+        const nextAccountId = String(acc.accountId || "");
+        const loggedOut = Boolean(prev?.loggedIn && !nextLoggedIn);
+        const switchedAccount = Boolean(
+          prev?.loggedIn && nextLoggedIn && prev.accountId && nextAccountId && prev.accountId !== nextAccountId
+        );
         accountsState[key] = {
-          loggedIn: Boolean(acc.loggedIn),
+          loggedIn: nextLoggedIn,
+          accountId: nextAccountId,
           nickname: String(acc.nickname || ""),
           detail: String(acc.detail || ""),
           usedBytes: Number(acc.usedBytes || 0),
@@ -270,6 +306,9 @@ function register(ctx) {
           lowSpace: Boolean(acc.lowSpace),
           updatedAt: Number(acc.updatedAt || 0)
         };
+        if (loggedOut || switchedAccount) {
+          clearDriveImportedState(key);
+        }
       }
     }
   }
@@ -407,9 +446,38 @@ function register(ctx) {
     if (chars.length === 0) return "影片";
     return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : chars.join("");
   }
+  function pickFallbackForTransferFailure(errMsg, currentDriveType, fallbacks) {
+    if (!Array.isArray(fallbacks) || fallbacks.length === 0) return null;
+    if (isDeadLinkErrorMessage(errMsg)) {
+      const [nextItem, ...restFallbacks] = fallbacks;
+      return {
+        nextItem,
+        restFallbacks,
+        toastMsg: `片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`
+      };
+    }
+    if (isDriveLimitErrorMessage(errMsg)) {
+      const loggedInIdx = fallbacks.findIndex(
+        (cand) => cand?.driveType && cand.driveType !== currentDriveType && accountsState[cand.driveType]?.loggedIn
+      );
+      const diffDriveIdx = loggedInIdx >= 0 ? loggedInIdx : fallbacks.findIndex((cand) => cand?.driveType && cand.driveType !== currentDriveType);
+      if (diffDriveIdx >= 0) {
+        const nextItem = fallbacks[diffDriveIdx];
+        const restFallbacks = fallbacks.filter(
+          (_, idx) => idx !== diffDriveIdx && fallbacks[idx]?.driveType !== currentDriveType
+        );
+        return {
+          nextItem,
+          restFallbacks,
+          toastMsg: `${errMsg}，自动切换${driveShortLabel(nextItem.driveType)}备用源…`
+        };
+      }
+    }
+    return null;
+  }
   function pollTransferJob(key, runId, fallbackTitle, opts = {}) {
     stopPoller(key);
-    const { autoPlay = false, fallbacks = [], groupKey = "" } = opts;
+    const { autoPlay = false, fallbacks = [], groupKey = "", driveType = "" } = opts;
     const MAX_FRONTEND_INDEX_POLLS = 8;
     let indexWaitCount = 0;
     const setGroupState = (nextState) => {
@@ -485,11 +553,14 @@ function register(ctx) {
           setGroupState(null);
           activePollers.delete(key);
           const errMsg = String(job.error || "入库失败");
-          if (job.status === "failed" && Array.isArray(fallbacks) && fallbacks.length > 0 && isDeadLinkErrorMessage(errMsg)) {
-            const [nextItem, ...restFallbacks] = fallbacks;
-            ctx.ui.toast.info(`片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`);
-            void startItemImport(nextItem, { fallbacks: restFallbacks, groupKey: groupKey || key });
-            return;
+          const curDrive = String(driveType || job.input?.provider || "");
+          if (job.status === "failed") {
+            const fb = pickFallbackForTransferFailure(errMsg, curDrive, fallbacks);
+            if (fb) {
+              ctx.ui.toast.info(fb.toastMsg);
+              void startItemImport(fb.nextItem, { fallbacks: fb.restFallbacks, groupKey: groupKey || key });
+              return;
+            }
           }
           ctx.ui.toast.error(errMsg);
           return;
@@ -517,9 +588,8 @@ function register(ctx) {
       resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || "该资源"
     );
     if (existingState?.status === "loading") return;
-    const doneMediaId = Number(
-      existingState?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0
-    );
+    const driveInvalidated = Boolean(driveType && invalidatedDrives[driveType]);
+    const doneMediaId = driveInvalidated ? 0 : Number(existingState?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0);
     if (doneMediaId > 0 && (existingState?.status === "done" || item?.transferred)) {
       const opened = await openOrPlayImportedMedia(doneMediaId, displayTitle);
       if (opened) return;
@@ -569,7 +639,8 @@ function register(ctx) {
       pollTransferJob(key, runId, displayTitle, {
         autoPlay: true,
         fallbacks,
-        groupKey
+        groupKey,
+        driveType
       });
     } catch (err) {
       delete cardStates[key];
@@ -578,6 +649,7 @@ function register(ctx) {
       if (msg.includes("请先登录") && driveType) {
         accountsState[driveType] = {
           loggedIn: false,
+          accountId: "",
           nickname: "",
           detail: "",
           usedBytes: 0,
@@ -596,10 +668,10 @@ function register(ctx) {
         });
         return;
       }
-      if (fallbacks.length > 0 && isDeadLinkErrorMessage(msg)) {
-        const [nextItem, ...restFallbacks] = fallbacks;
-        ctx.ui.toast.info(`片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`);
-        void startItemImport(nextItem, { fallbacks: restFallbacks, groupKey });
+      const fb = pickFallbackForTransferFailure(msg, driveType, fallbacks);
+      if (fb) {
+        ctx.ui.toast.info(fb.toastMsg);
+        void startItemImport(fb.nextItem, { fallbacks: fb.restFallbacks, groupKey });
         return;
       }
       ctx.ui.toast.error(msg);
@@ -929,6 +1001,10 @@ function register(ctx) {
     activeAccountDialog = dialogHandle;
   }
   function hasReadyMediaId(item, state) {
+    const drive = String(item?.driveType || "");
+    if (drive && invalidatedDrives[drive] && state?.status !== "done") {
+      return false;
+    }
     const id = Number(state?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0);
     return id > 0 && (state?.status === "done" || Boolean(item?.transferred));
   }
@@ -1428,6 +1504,9 @@ function register(ctx) {
             cursor: query.page > 1 ? searchCursorByKey.get(cursorKey) || null : null
           });
           syncAccounts(res?.accounts);
+          invalidatedDrives.quark = false;
+          invalidatedDrives["115"] = false;
+          invalidatedDrives.guangya = false;
           syncActiveJobs(res?.activeJobs);
           if (query.page <= 1) {
             syncImportedMedia(Array.isArray(res?.importedMedia) ? res.importedMedia : []);
@@ -1445,7 +1524,9 @@ function register(ctx) {
           reconcileCardStates(resultItems);
           const effectiveKeyword = String(res?.resolvedKeyword || keyword || "").trim();
           if (query.page <= 1) {
-            lastPreviewKeyword = effectiveKeyword;
+            if (driveType === "all" || !lastPreviewKeyword) {
+              lastPreviewKeyword = effectiveKeyword;
+            }
             if (driveType === "all") {
               queuePosterEnrichment(resultItems, effectiveKeyword);
             }

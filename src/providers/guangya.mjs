@@ -3,6 +3,7 @@ import {
   filterVideoFiles,
   hasArchiveFiles,
   hasISOFiles,
+  isVideoFilename,
   naturalCompare,
   sanitizePathSegment,
 } from "../core.mjs"
@@ -420,16 +421,40 @@ export async function transferGuangyaShare(account, { shareId, password = "", ro
   const targetDirId = await ensureGuangyaDir(account, rootId, subName)
 
   // Reuse already-restored videos in this isolated folder if present
+  const isGyShareItemDir = (it) => {
+    if (typeof it?.isDir === "boolean") return it.isDir
+    const rt = gyInt(it?.resType)
+    const sz = gyInt(it?.fileSize) || gyInt(it?.size)
+    return rt === 2 || (rt === 0 && gyInt(it?.fileType) === 0 && sz === 0) || it?.type === "dir" || it?.type === "folder"
+  }
+  const hasShareSubdirs = rawList.some(isGyShareItemDir)
+  const expectedRootVideos = rawList.filter(
+    (it) => !isGyShareItemDir(it) && isVideoFilename(gyStr(it?.fileName) || gyStr(it?.name))
+  ).length
+
+  let existingVideos = []
   try {
     const existingFiles = await listGuangyaFilesRecursive(account, targetDirId)
-    const existingVideos = filterVideoFiles(existingFiles)
-    if (existingVideos.length > 0 && existingVideos.length >= fileIds.length) {
-      return {
-        rootId,
-        rootDirName: desiredRootName,
-        targetDirId,
-        shareTitle,
-        existingVideos,
+    existingVideos = filterVideoFiles(existingFiles)
+    if (existingVideos.length > 0) {
+      let reusable =
+        existingFiles.length >= fileIds.length ||
+        (!hasShareSubdirs && existingVideos.length >= Math.max(1, expectedRootVideos))
+      if (!reusable && hasShareSubdirs) {
+        const topEntries = await listGuangyaDir(account, targetDirId)
+        const topNames = new Set(topEntries.map((e) => e.fileName))
+        reusable = rawList
+          .filter((it) => isGyShareItemDir(it) || isVideoFilename(gyStr(it?.fileName) || gyStr(it?.name)))
+          .every((it) => topNames.has(gyStr(it?.fileName) || gyStr(it?.name)))
+      }
+      if (reusable) {
+        return {
+          rootId,
+          rootDirName: desiredRootName,
+          targetDirId,
+          shareTitle,
+          existingVideos,
+        }
       }
     }
   } catch {
@@ -443,6 +468,15 @@ export async function transferGuangyaShare(account, { shareId, password = "", ro
     parentId: targetDirId,
   })
   if (restoreResp?.error || (restoreResp?.msg && restoreResp.msg !== "success")) {
+    if (existingVideos.length > 0) {
+      return {
+        rootId,
+        rootDirName: desiredRootName,
+        targetDirId,
+        shareTitle,
+        existingVideos,
+      }
+    }
     throw new Error(`光鸭转存失败: ${restoreResp.error || restoreResp.msg}`)
   }
 

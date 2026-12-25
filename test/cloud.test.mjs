@@ -145,17 +145,19 @@ test("sanitizePathSegment & buildStrmTarget cap UTF-8 byte length below filesyst
 test("buildStrmTarget produces movie and tv paths", () => {
   const movie = buildStrmTarget({
     baseDir: "云盘影视",
+    provider: "quark",
     mediaType: "movie",
     title: "沙丘2",
     year: 2024,
     tmdbId: 693134,
     originalFilename: "Dune.Part.Two.2024.2160p.mkv",
   })
-  assert.equal(movie.path, "云盘影视/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024).strm")
+  assert.equal(movie.path, "云盘影视/夸克网盘/沙丘2 (2024)/沙丘2 (2024).strm")
   assert.equal(movie.streamSuffix, "沙丘2 (2024).mkv")
 
   const tv = buildStrmTarget({
     baseDir: "云盘影视",
+    provider: "115",
     mediaType: "tv",
     title: "人生切割术",
     year: 2022,
@@ -164,7 +166,7 @@ test("buildStrmTarget produces movie and tv paths", () => {
     episode: 5,
     originalFilename: "ep05.mp4",
   })
-  assert.equal(tv.path, "云盘影视/人生切割术 (2022) {tmdb-95396}/Season 02/人生切割术 S02E05.strm")
+  assert.equal(tv.path, "云盘影视/115网盘/人生切割术 (2022)/Season 02/人生切割术 S02E05.strm")
 })
 
 test("parseShareLink supports quark, 115 domains, and guangya", () => {
@@ -907,7 +909,7 @@ test("built dist/backend.js runs end-to-end 115 workflow in QuickJS-like sandbox
   assert.ok(metadataQueries.some((q) => q.kind === "movie"))
   assert.equal(scanCalls.length, 1)
 
-  const expectedStrmPath = "云盘影视/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024).strm"
+  const expectedStrmPath = "云盘影视/115网盘/沙丘2 (2024)/沙丘2 (2024).strm"
   assert.ok(userHomeFiles.has(expectedStrmPath))
   assert.match(userHomeFiles.get(expectedStrmPath), /^https:\/\/movie\.local\/s\/plugins\/cloud\/serve\/stream\//)
   assert.match(userHomeFiles.get(expectedStrmPath), /provider=115&fid=pc_dune2/)

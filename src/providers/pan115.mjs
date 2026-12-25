@@ -1,4 +1,12 @@
-import { cleanMediaTitle, fileExt, isVideoFilename, naturalCompare, sanitizePathSegment } from "../core.mjs"
+import {
+  cleanMediaTitle,
+  fileExt,
+  filterVideoFiles,
+  formatCapacitySummary,
+  isVideoFilename,
+  naturalCompare,
+  sanitizePathSegment,
+} from "../core.mjs"
 import { qrCodeToSvgDataUri } from "../qrcode.mjs"
 
 export const PAN115_UA =
@@ -434,7 +442,7 @@ export async function verifyPan115Cookie(cookie, hintName = "") {
       if (total > 0) {
         totalBytes = total
         usedBytes = Math.max(0, used)
-        capText = `${(used / 1024 ** 4).toFixed(2)}TB / ${(total / 1024 ** 4).toFixed(1)}TB`
+        capText = formatCapacitySummary(usedBytes, totalBytes)
       }
     }
   } catch {
@@ -760,6 +768,39 @@ export async function transferPan115Share(account, { shareId, password = "", roo
     existingFiles = await listPan115FilesRecursive(account, targetCid)
   } catch {
     existingFiles = []
+  }
+  const existingVideos = filterVideoFiles(existingFiles)
+  if (existingVideos.length > 0) {
+    const isSnapDir = (it) => {
+      const fc = p115JsonStr(it?.fc)
+      const fid = p115JsonStr(it?.fid)
+      const cid = p115JsonStr(it?.cid)
+      return fc === "0" || (fid === "" && cid !== "" && cid !== "0") || p115JsonStr(it?.isfolder) === "1"
+    }
+    const snapName = (it) => p115JsonStr(it?.n) || p115JsonStr(it?.fn)
+    const hasShareSubdirs = snapList.some(isSnapDir)
+    const expectedRootVideos = snapList.filter((it) => !isSnapDir(it) && isVideoFilename(snapName(it))).length
+    let reusable = !hasShareSubdirs && (existingFiles.length >= fileIds.length || existingVideos.length >= Math.max(1, expectedRootVideos))
+    if (!reusable && hasShareSubdirs) {
+      try {
+        const topEntries = await pan115ListDir(cookie, targetCid)
+        const topNames = new Set(topEntries.map((e) => e.name))
+        reusable = snapList
+          .filter((it) => isSnapDir(it) || isVideoFilename(snapName(it)))
+          .every((it) => topNames.has(snapName(it)))
+      } catch {
+        reusable = false
+      }
+    }
+    if (reusable) {
+      return {
+        rootCid,
+        rootDirName: effectiveRootName,
+        targetDirId: targetCid,
+        shareTitle,
+        existingVideos,
+      }
+    }
   }
 
   for (let start = 0; start < fileIds.length; start += 100) {

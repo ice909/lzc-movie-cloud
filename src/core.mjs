@@ -807,20 +807,24 @@ export function pad2(n) {
 
 export function buildStrmTarget({
   baseDir,
+  provider = "",
   mediaType,
   title,
   year,
-  tmdbId,
   season,
   episode,
   originalFilename,
   variantLabel = "",
 }) {
   const safeBase = sanitizeRelDir(baseDir) || "云盘影视"
+  const providerSegment =
+    provider && isSupportedProvider(provider)
+      ? sanitizePathSegment(providerLabel(provider), 48)
+      : ""
+  const effectiveBase = providerSegment ? `${safeBase}/${providerSegment}` : safeBase
   const safeTitle = sanitizePathSegment(title) || sanitizePathSegment(fileStem(originalFilename)) || "未命名影视"
   const yearSuffix = year > 0 ? ` (${year})` : ""
-  const tmdbSuffix = tmdbId ? ` {tmdb-${tmdbId}}` : ""
-  const folderName = `${safeTitle}${yearSuffix}${tmdbSuffix}`
+  const folderName = `${safeTitle}${yearSuffix}`
   const safeVariant = sanitizePathSegment(variantLabel, 48)
   const variantFileSuffix = safeVariant ? ` - ${safeVariant}` : ""
   const variantStreamDot = safeVariant ? `.${safeVariant.replace(/\s+/g, ".")}` : ""
@@ -829,7 +833,7 @@ export function buildStrmTarget({
   if (mediaType === "tv") {
     const sNum = Math.max(1, Number(season) || 1)
     const eNum = Math.max(1, Number(episode) || 1)
-    const dir = `${safeBase}/${folderName}/Season ${pad2(sNum)}`
+    const dir = `${effectiveBase}/${folderName}/Season ${pad2(sNum)}`
     const strmFilename = `${safeTitle} S${pad2(sNum)}E${pad2(eNum)}${variantFileSuffix}.strm`
     const streamSuffix = `${safeTitle}.S${pad2(sNum)}E${pad2(eNum)}${variantStreamDot}${ext}`
     return {
@@ -839,7 +843,7 @@ export function buildStrmTarget({
     }
   }
 
-  const dir = `${safeBase}/${folderName}`
+  const dir = `${effectiveBase}/${folderName}`
   const strmFilename = `${safeTitle}${yearSuffix}${variantFileSuffix}.strm`
   const streamSuffix = `${safeTitle}${yearSuffix}${variantStreamDot}${ext}`
   return {
@@ -848,6 +852,41 @@ export function buildStrmTarget({
     streamSuffix,
   }
 }
+
+export function resolveAccountIdentity(provider, rawAccount) {
+  if (!rawAccount || typeof rawAccount !== "object") return ""
+  const loggedIn = Boolean(rawAccount.cookie || rawAccount.accessToken || rawAccount.refreshToken)
+  if (!loggedIn) return ""
+  const uid = String(rawAccount.userId || rawAccount.uid || "").trim()
+  if (uid) return `${provider}:${uid}`
+  const nick = String(rawAccount.nickname || "").trim()
+  if (nick) return `${provider}:nick:${nick}`
+  return ""
+}
+
+export function formatByteSize(bytes) {
+  const n = Number(bytes || 0)
+  if (!Number.isFinite(n) || n <= 0) return "0B"
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"]
+  let v = n
+  let idx = 0
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx += 1
+  }
+  if (idx === 0) return `${Math.round(v)}B`
+  const decimals = v >= 100 ? 0 : v >= 10 ? 1 : 2
+  return `${v.toFixed(decimals)}${units[idx]}`
+}
+
+export function formatCapacitySummary(usedBytes, totalBytes) {
+  const total = Number(totalBytes || 0)
+  if (!Number.isFinite(total) || total <= 0) return ""
+  const used = Math.max(0, Number(usedBytes || 0))
+  return `${formatByteSize(used)} / ${formatByteSize(total)}`
+}
+
+const RE_CAPACITY_PAIR = /\d+(?:\.\d+)?\s*[KMGTPE]?B\s*\/\s*\d+(?:\.\d+)?\s*[KMGTPE]?B/i
 
 export function toAccountStatus(provider, rawAccount) {
   const loggedIn = Boolean(rawAccount && (rawAccount.cookie || rawAccount.accessToken || rawAccount.refreshToken))
@@ -859,12 +898,22 @@ export function toAccountStatus(provider, rawAccount) {
   const freeBytes = totalBytes > 0 ? Math.max(0, totalBytes - usedBytes) : 0
   const usagePercent = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0
   const lowSpace = totalBytes > 0 && (freeBytes < 10 * 1024 ** 3 || usagePercent >= 92)
+  let detail = loggedIn ? String(rawAccount.detail || "").trim() : ""
+  if (loggedIn && totalBytes > 0) {
+    const capSummary = formatCapacitySummary(usedBytes, totalBytes)
+    if (capSummary) {
+      detail = RE_CAPACITY_PAIR.test(detail)
+        ? detail.replace(RE_CAPACITY_PAIR, capSummary)
+        : [detail, capSummary].filter(Boolean).join(" · ")
+    }
+  }
   return {
     provider,
     label: providerLabel(provider),
     loggedIn,
+    accountId: loggedIn ? resolveAccountIdentity(provider, rawAccount) : "",
     nickname: loggedIn ? String(rawAccount.nickname || rawAccount.userId || "已登录") : "",
-    detail: loggedIn ? String(rawAccount.detail || "") : "",
+    detail,
     usedBytes,
     totalBytes,
     freeBytes,

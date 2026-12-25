@@ -2,6 +2,7 @@ import {
   cleanMediaTitle,
   fileExt,
   filterVideoFiles,
+  formatCapacitySummary,
   hasArchiveFiles,
   hasISOFiles,
   isVideoFilename,
@@ -152,6 +153,7 @@ export async function verifyQuarkCookie(cookie, hintNickname = "") {
   let merged = cleanCookie
   let infoOk = false
   let infoNickname = ""
+  let infoUserId = ""
   try {
     const resp = await host.fetch(`${PAN_BASE}/account/info?fr=pc&platform=pc`, {
       headers: quarkHeaders(merged),
@@ -161,12 +163,14 @@ export async function verifyQuarkCookie(cookie, hintNickname = "") {
     const hasAccountObj = Boolean(info?.data && typeof info.data === "object" && !Array.isArray(info.data))
     infoOk = Boolean(resp.ok && info?.success && hasAccountObj)
     infoNickname = String(info?.data?.nickname || info?.data?.mobilekps || "").trim()
+    infoUserId = String(info?.data?.uid || info?.data?.user_id || info?.data?.kps_wg_uid || info?.data?.mobilekps || "").trim()
   } catch {
     // fallback to /member check below
   }
 
   let memberOk = false
   let memberNickname = ""
+  let memberUserId = ""
   let memberType = ""
   let usedBytes = 0
   let totalBytes = 0
@@ -179,6 +183,7 @@ export async function verifyQuarkCookie(cookie, hintNickname = "") {
     if (memberResp.ok && m?.code === 0) {
       memberOk = true
       memberNickname = String(m?.data?.nickname || "").trim()
+      memberUserId = String(m?.data?.uid || m?.data?.member_uid || m?.data?.user_id || "").trim()
       memberType = String(m?.data?.member_type || "").trim()
       const total = Number(m?.data?.total_capacity || 0)
       const used = Number(m?.data?.use_capacity || 0)
@@ -209,12 +214,14 @@ export async function verifyQuarkCookie(cookie, hintNickname = "") {
     // optional growth info
   }
 
-  const capText = totalBytes > 0 ? `${(usedBytes / 1024 ** 4).toFixed(2)}TB / ${(totalBytes / 1024 ** 4).toFixed(1)}TB` : ""
+  const capText = totalBytes > 0 ? formatCapacitySummary(usedBytes, totalBytes) : ""
   const detail = [memberType, capText].filter(Boolean).join(" · ")
   const nickname = infoNickname || memberNickname || String(hintNickname || "").trim() || "夸克用户"
+  const userId = infoUserId || memberUserId
 
   return {
     cookie: merged,
+    ...(userId ? { userId } : {}),
     nickname,
     detail,
     usedBytes,
@@ -414,18 +421,33 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
 
   const fidList = shareItems.map((i) => i.fid).filter(Boolean)
   const fidTokenList = shareItems.filter((i) => i.fid).map((i) => i.share_fid_token)
+  const hasShareSubdirs = shareItems.some((i) => Boolean(i?.dir))
+  const expectedRootVideos = shareItems.filter((i) => !i?.dir && isVideoFilename(i?.file_name)).length
 
   // Reuse existing transferred videos if this isolated share folder already has them
+  let existingVideos = []
   try {
     const existingFiles = await listQuarkFilesRecursive(account, targetDirFid)
-    const existingVideos = filterVideoFiles(existingFiles)
-    if (existingVideos.length > 0 && existingVideos.length >= fidList.length) {
-      return {
-        rootFid,
-        rootDirName: desiredRootName,
-        targetDirFid,
-        shareTitle,
-        existingVideos,
+    existingVideos = filterVideoFiles(existingFiles)
+    if (existingVideos.length > 0) {
+      let reusable =
+        existingFiles.length >= fidList.length ||
+        (!hasShareSubdirs && existingVideos.length >= Math.max(1, expectedRootVideos))
+      if (!reusable && hasShareSubdirs) {
+        const topEntries = await listQuarkDirEntries(cookie, targetDirFid)
+        const topNames = new Set(topEntries.map((e) => String(e?.file_name || "")))
+        reusable = shareItems
+          .filter((i) => i?.dir || isVideoFilename(i?.file_name))
+          .every((i) => topNames.has(String(i?.file_name || "")))
+      }
+      if (reusable) {
+        return {
+          rootFid,
+          rootDirName: desiredRootName,
+          targetDirFid,
+          shareTitle,
+          existingVideos,
+        }
       }
     }
   } catch {
@@ -448,6 +470,9 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
   })
   const saveData = await saveResp.json()
   if (!saveResp.ok || saveData?.code !== 0) {
+    if (existingVideos.length > 0) {
+      return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos }
+    }
     throw new Error(saveData?.message || "夸克转存提交失败")
   }
 
@@ -462,6 +487,9 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
       const tData = await tResp.json()
       if (tData?.data?.status === 2) break
       if (tData?.data?.status === 3) {
+        if (existingVideos.length > 0) {
+          return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos }
+        }
         throw new Error(tData?.data?.message || "夸克转存任务失败")
       }
       host.sleep(600)

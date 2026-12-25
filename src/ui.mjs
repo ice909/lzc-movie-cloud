@@ -1285,8 +1285,8 @@ export function register(ctx) {
   ) {
     const tKey = String(card?.__titleKey || "")
     const kwScore = titleKeywordMatchScore(tKey, activeKw)
-    let score = rankSourceCandidate(card) + kwScore
-    // Never let an unrelated already-imported item (+10000) outrank a genuine title match
+    // Pure search relevance + quality: never distort movie selection by imported/logged-in status
+    let score = Number(card?.qualityScore || 0) + kwScore
     if (hasKeywordMatchedGroup && kwScore === 0) {
       score -= 20000
     }

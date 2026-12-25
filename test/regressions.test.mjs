@@ -687,6 +687,8 @@ test("previewTransform aggregates by (title + drive), shares posters across driv
         poster: "",
         year: 2013,
         driveType: "quark",
+        transferred: true,
+        mediaId: 905,
       },
       {
         shareKey: "quark:im_pack",
@@ -2670,6 +2672,17 @@ test("substring keyword search ('小卖部') prioritizes '资源名称：云边�
   })()
   assert.ok(renderedCard.props.poster.startsWith("/api/media/image?url="))
   assert.ok(decodeURIComponent(renderedCard.props.poster).endsWith("/t/p/w342/yunbian2024.jpg"))
+
+  const { sortCloudSearchResults } = await import("../src/search.mjs")
+  const rankedList = sortCloudSearchResults(
+    [
+      { shareKey: "115:mybf", title: "我的天才女友", cleanTitle: "我的天才女友", transferred: true, tags: ["4K"] },
+      { shareKey: "115:yb", title: "云边有个小卖部", cleanTitle: "云边有个小卖部", transferred: false, tags: ["4K"] },
+    ],
+    "default",
+    "小卖部"
+  )
+  assert.equal(rankedList[0].shareKey, "115:yb", "Imported status never overrides title relevance in list sort")
 
   uiReg.dispose()
 })

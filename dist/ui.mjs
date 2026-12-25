@@ -1192,7 +1192,7 @@ function register(ctx) {
   function scoreDriveRepresentative(card, idxInDrive, activeKw, consensusTitleKey, hasKeywordMatchedGroup = false) {
     const tKey = String(card?.__titleKey || "");
     const kwScore = titleKeywordMatchScore(tKey, activeKw);
-    let score = rankSourceCandidate(card) + kwScore;
+    let score = Number(card?.qualityScore || 0) + kwScore;
     if (hasKeywordMatchedGroup && kwScore === 0) {
       score -= 2e4;
     }

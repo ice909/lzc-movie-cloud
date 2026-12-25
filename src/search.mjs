@@ -737,7 +737,6 @@ function computeRelevanceScore(item, keyword) {
   if (t === q) score += 60
   else if (t.startsWith(q)) score += 35
   else if (t.includes(q)) score += 20
-  if (item.transferred) score += 25
   if (item.verified) score += 15
   if (!item.warning) score += 10
   return score + Math.round(computeQualityScore(item) * 0.4)

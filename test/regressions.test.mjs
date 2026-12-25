@@ -1406,7 +1406,6 @@ test("previewTransform matches (same drive + same movie/season) across different
       invoke: async (actionName, payload) => {
         if (actionName === "search") return mockSearchResponse
         if (actionName === "resolvePosters") return { posters: {} }
-        if (actionName === "verifyHits") return { alive: [], dead: [] }
         if (actionName === "startTransfer") {
           startedTransfers.push(payload)
           return { job: { id: "job-x", status: "queued" } }
@@ -2115,7 +2114,7 @@ test("same-account deleted cloud file self-heals on serve.stream and preflight b
   assert.equal(libraryScanCount, scansBeforeGy, "must not trigger library scan when preflight fails")
 })
 
-test("UI auto-fallbacks to sibling logged-in drive on space/VIP limit errors and invalidates stale card mediaId on account switch", async () => {
+test("UI surfaces space/VIP limit errors directly without switching across drives and invalidates stale card mediaId on account switch", async () => {
   const uiBundle = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
   const uiNoImport = uiBundle
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']vue["'];?\s*/m, "")
@@ -2152,6 +2151,7 @@ test("UI auto-fallbacks to sibling logged-in drive on space/VIP limit errors and
   const startedLinks = []
   const playedIds = []
   const infoToasts = []
+  const errorToasts = []
   let accounts = [
     { provider: "115", loggedIn: true, accountId: "115:103772217", nickname: "115普通号" },
     { provider: "quark", loggedIn: true, accountId: "quark:u_qk_1", nickname: "夸父8482" },
@@ -2178,7 +2178,7 @@ test("UI auto-fallbacks to sibling logged-in drive on space/VIP limit errors and
       toast: {
         info: (m) => infoToasts.push(m),
         success() {},
-        error() {},
+        error: (m) => errorToasts.push(m),
         warning() {},
       },
     },
@@ -2267,9 +2267,9 @@ test("UI auto-fallbacks to sibling logged-in drive on space/VIP limit errors and
   const PosterComp = searchSec.previewItemComponent
   const sRes = await searchSec.search({ keyword: "钢铁侠", page: 1, filters: { driveType: "all" } })
 
-  // 1. Trigger item with 115 primary + 115 & Quark fallbacks -> 115 fails with space limit -> skips sibling 115 and switches to Quark!
-  const itemWithCrossFallbacks = sRes.items[0]
-  await PosterComp.setup({ item: itemWithCrossFallbacks })().props.onClick()
+  // 1. Trigger 115 item that fails with space limit -> surfaces error directly without auto-switching to Quark
+  const item115 = sRes.items[0]
+  await PosterComp.setup({ item: item115 })().props.onClick()
   for (let round = 0; round < 6; round++) {
     await new Promise((r) => setImmediate(r))
     while (timers.length > 0) {
@@ -2278,12 +2278,10 @@ test("UI auto-fallbacks to sibling logged-in drive on space/VIP limit errors and
       await new Promise((r) => setImmediate(r))
     }
   }
-  assert.deepEqual(startedLinks, [
-    "https://115cdn.com/s/sw_lowspace?password=6969",
-    "https://pan.quark.cn/s/qk_backup_ok",
-  ])
-  assert.ok(infoToasts.some((m) => m.includes("自动切换夸克备用源")))
-  assert.deepEqual(playedIds, [888])
+  assert.deepEqual(startedLinks, ["https://115cdn.com/s/sw_lowspace?password=6969"])
+  assert.equal(infoToasts.length, 0)
+  assert.deepEqual(errorToasts, ["115 网盘剩余空间不足: 空间不足，请扩容后再接收"])
+  assert.deepEqual(playedIds, [])
 
   // 2. Simulate switching Quark account via Account Dialog without re-searching -> stale mediaId on existing Quark item is invalidated
   searchSec.emptyAction.onClick()
@@ -2333,4 +2331,345 @@ test("15GB 115 account with 0B used formats as 0B / 15.0GB instead of 0.00TB / 0
   })
   assert.equal(legacy115.detail, "普通用户 · 0B / 15.0GB")
   assert.equal(legacy115.freeBytes, 16106127360)
+})
+
+test("manual credential import rejects garbage/expired cookies and tokens with friendly fixed Chinese copy without HTTP 502 (#78225)", async () => {
+  const {
+    CREDENTIAL_NETWORK_ERROR_MESSAGE,
+    INVALID_CREDENTIAL_MESSAGE,
+    formatCredentialImportError,
+    sanitizeManualCredential,
+  } = await import("../src/core.mjs")
+
+  assert.equal(INVALID_CREDENTIAL_MESSAGE, "登录凭证无效或已过期，请重新获取")
+  assert.equal(sanitizeManualCredential("guangya", "驱蚊器武切维奇"), "")
+  assert.equal(sanitizeManualCredential("quark", "驱蚊器武切维奇"), "")
+  assert.equal(sanitizeManualCredential("115", "123456"), "")
+  assert.equal(sanitizeManualCredential("quark", "Cookie: kps=abc123; sign=xyz"), "kps=abc123; sign=xyz")
+  assert.equal(sanitizeManualCredential("guangya", "Bearer eyJhbGciOiJIUzI1NiJ9.token"), "eyJhbGciOiJIUzI1NiJ9.token")
+  assert.equal(formatCredentialImportError(new Error("Request failed with status code 502")), INVALID_CREDENTIAL_MESSAGE)
+  assert.equal(formatCredentialImportError(new Error("dial tcp: i/o timeout")), CREDENTIAL_NETWORK_ERROR_MESSAGE)
+
+  // Verify dist/backend.js importCookie returns { ok: false, error } without throwing 502 or firing outbound fetch on garbage input
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  let outboundFetchCount = 0
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    URL,
+    URLSearchParams,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    TextEncoder,
+    TextDecoder,
+    Promise,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    TypeError,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    setTimeout,
+    clearTimeout,
+    host: {
+      context: { userId: "u1", settingsRevision: 1 },
+      settings: { all: () => ({}) },
+      kv: {
+        get: () => ({ found: false }),
+        set: () => {},
+        delete: () => {},
+        list: () => ({ items: [], nextCursor: null }),
+      },
+      cache: { get: () => ({ found: false }), put: () => {} },
+      userHome: { list: () => [] },
+      library: { list: () => [] },
+      media: { list: () => ({ items: [], nextCursor: null }) },
+      fetch: async () => {
+        outboundFetchCount += 1
+        return { ok: false, status: 401, json: async () => ({ error: "invalid_grant" }), text: async () => "" }
+      },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    },
+  }
+  const wrapped = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(sandbox)
+  new vm.Script(wrapped, { filename: "dist/backend.js" }).runInContext(sandbox)
+  const plugin = sandbox.__pluginExports
+
+  const badGy = await plugin.actions.importCookie({ provider: "guangya", token: "驱蚊器武切维奇" })
+  assert.equal(badGy.ok, false)
+  assert.equal(badGy.error, INVALID_CREDENTIAL_MESSAGE)
+  assert.equal(outboundFetchCount, 0)
+
+  const badQk = await plugin.actions.importCookie({ provider: "quark", cookie: "驱蚊器武切维奇" })
+  assert.equal(badQk.ok, false)
+  assert.equal(badQk.error, INVALID_CREDENTIAL_MESSAGE)
+  assert.equal(outboundFetchCount, 0)
+
+  // Valid format but rejected by upstream 401 -> still resolves cleanly with fixed Chinese message (no 502 throw)
+  const expiredGy = await plugin.actions.importCookie({ provider: "guangya", token: "expired_refresh_token_12345" })
+  assert.equal(expiredGy.ok, false)
+  assert.equal(expiredGy.error, INVALID_CREDENTIAL_MESSAGE)
+  assert.ok(outboundFetchCount > 0)
+})
+
+test("transferQuarkShare formats emptied Quark shares and capacity limit errors clearly", async () => {
+  const { transferQuarkShare } = await import("../src/providers/quark.mjs")
+
+  const prevHost = globalThis.host
+  try {
+    globalThis.host = {
+      sleep: () => {},
+      fetch: async (reqOrBatch) => {
+        const handleOne = async (req) => {
+          const url = typeof req === "string" ? req : req.url
+          if (url.includes("/share/sharepage/token")) {
+            const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body || {}
+            return new Response(
+              JSON.stringify({
+                code: 0,
+                data: { stoken: `st_${body.pwd_id}`, title: "狄仁杰之玄龙六相" },
+              }),
+              { status: 200 }
+            )
+          }
+          if (url.includes("/share/sharepage/detail")) {
+            const u = new URL(url)
+            const pwdId = u.searchParams.get("pwd_id")
+            if (pwdId === "64e416cbae78") {
+              return new Response(
+                JSON.stringify({
+                  code: 0,
+                  data: {
+                    share: { pwd_id: "64e416cbae78", status: 3, audit_status: 4, all_file_num: 0 },
+                    list: [],
+                  },
+                }),
+                { status: 200 }
+              )
+            }
+            return new Response(
+              JSON.stringify({
+                code: 0,
+                data: {
+                  share: { pwd_id: pwdId, status: 1 },
+                  list: [{ fid: "f1", file_name: "movie.mkv", dir: false, share_fid_token: "t1" }],
+                },
+              }),
+              { status: 200 }
+            )
+          }
+          if (url.includes("/file/sort")) {
+            return new Response(JSON.stringify({ code: 0, data: { list: [] } }), { status: 200 })
+          }
+          if (url.includes("/clouddrive/file?")) {
+            return new Response(JSON.stringify({ code: 0, data: { fid: "dir_1" } }), { status: 200 })
+          }
+          if (url.includes("/share/sharepage/save")) {
+            return new Response(
+              JSON.stringify({ status: 403, code: 41020, message: "capacity limit[10737418240]" }),
+              { status: 403 }
+            )
+          }
+          return new Response("{}", { status: 200 })
+        }
+
+        if (Array.isArray(reqOrBatch)) {
+          return Promise.all(reqOrBatch.map(handleOne))
+        }
+        return handleOne(reqOrBatch)
+      },
+    }
+
+    await assert.rejects(
+      () =>
+        transferQuarkShare(
+          { cookie: "kps=1" },
+          { shareId: "64e416cbae78", password: "8888", rootDirName: "懒猫影视转存" }
+        ),
+      /^Error: 该分享已失效，文件已被分享者删除$/
+    )
+
+    await assert.rejects(
+      () =>
+        transferQuarkShare(
+          { cookie: "kps=1" },
+          { shareId: "live_share_1", password: "", rootDirName: "懒猫影视转存" }
+        ),
+      /夸克网盘剩余空间不足，请清理或扩容后再试/
+    )
+  } finally {
+    globalThis.host = prevHost
+  }
+})
+
+test("substring keyword search ('小卖部') prioritizes '资源名称：云边有个小卖部' over 3-drive synopsis noise and proxies TMDB posters", async () => {
+  const { cleanMediaTitle } = await import("../src/core.mjs")
+  const { pickSearchDisplayTitle } = await import("../src/search.mjs")
+  assert.deepEqual(cleanMediaTitle("资源名称：云边有个小卖部（2024）4K"), {
+    title: "云边有个小卖部",
+    year: 2024,
+  })
+  assert.equal(pickSearchDisplayTitle("资源名称：云边有个小卖部（2024）4K"), "云边有个小卖部（2024）4K")
+
+  const uiBundle = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
+  const uiNoImport = uiBundle
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']vue["'];?\s*/m, "")
+    .replace(/\bexport\s*\{[^}]*\};?\s*$/m, "")
+    .replace(/^export\s+default\s+register;?\s*$/m, "")
+    .replace(/^export\s+function\s+register\b/m, "function register")
+
+  const uiSandbox = {
+    DOMException: globalThis.DOMException,
+    Set,
+    Map,
+    clearTimeout,
+    setTimeout,
+    clearInterval,
+    setInterval,
+    Teleport: "Teleport",
+    computed: (fn) => ({ get value() { return fn() } }),
+    defineComponent: (def) => def,
+    h: (type, props, children) => ({ type, props, children }),
+    nextTick: async (cb) => { if (typeof cb === "function") cb() },
+    onBeforeUnmount: () => {},
+    onMounted: () => {},
+    reactive: (obj) => obj,
+    ref: (v) => ({ value: v }),
+    watch: (_src, cb, opts) => { if (opts?.immediate) cb() },
+  }
+  vm.createContext(uiSandbox)
+  const regFn = new vm.Script(`${uiNoImport}\nregister;`, { filename: "dist/ui.mjs" }).runInContext(uiSandbox)
+
+  const tmdbHost = ["tmdb", "services", "lazycat", "cloud"].join(".")
+  const rawTmdbPoster = "https://" + tmdbHost + "/t/p/original/yunbian2024.jpg"
+
+  const uiReg = regFn({
+    ui: {
+      components: {
+        PosterCard: { name: "PosterCard" },
+        Button: { name: "Button" },
+        Tabs: { name: "Tabs" },
+        Textarea: { name: "Textarea" },
+        Loading: { name: "Loading" },
+        Tag: { name: "Tag" },
+      },
+      openDialog: () => ({ close() {} }),
+      toast: { info() {}, success() {}, error() {}, warning() {} },
+    },
+    plugin: {
+      invoke: async (action) => {
+        if (action === "search") {
+          return {
+            items: [
+              {
+                shareKey: "115:yunbian",
+                shareId: "yunbian",
+                title: "资源名称：云边有个小卖部（2024）4K",
+                cleanTitle: "云边有个小卖部",
+                year: 2024,
+                driveType: "115",
+                size: "7.33 GB",
+                tags: ["4K"],
+                qualityScore: 42,
+              },
+              {
+                shareKey: "quark:mybf",
+                shareId: "mybf",
+                title: "我的天才女友(四季合集)【4K.高码率】【杜比视界】【内封简中】【青春/女性】",
+                cleanTitle: "我的天才女友",
+                year: 0,
+                driveType: "quark",
+                size: "264 GB",
+                tags: ["4K", "杜比视界", "中字", "高码"],
+                qualityScore: 86,
+                transferred: true,
+                mediaId: 901,
+              },
+              {
+                shareKey: "guangya:mybf",
+                shareId: "mybf",
+                title: "我的天才女友(四季合集)【4K.高码率】【杜比视界】【内封简中】【青春/女性】",
+                cleanTitle: "我的天才女友",
+                year: 0,
+                driveType: "guangya",
+                size: "264 GB",
+                tags: ["4K", "杜比视界", "中字", "高码"],
+                qualityScore: 86,
+                transferred: true,
+                mediaId: 902,
+              },
+              {
+                shareKey: "115:mybf",
+                shareId: "mybf",
+                title: "我的天才女友(四季合集)【4K.高码率】【杜比视界】【内封简中】【青春/女性】",
+                cleanTitle: "我的天才女友",
+                year: 0,
+                driveType: "115",
+                size: "264 GB",
+                tags: ["4K", "杜比视界", "中字", "高码"],
+                qualityScore: 86,
+                transferred: true,
+                mediaId: 903,
+              },
+            ],
+            driveCounts: { all: 4, quark: 1, "115": 2, guangya: 1 },
+            accounts: [],
+            activeJobs: [],
+          }
+        }
+        if (action === "resolvePosters") {
+          return {
+            posters: {
+              "115:yunbian": {
+                poster: rawTmdbPoster,
+                displayTitle: "云边有个小卖部",
+                year: 2024,
+                tmdbId: 1188104,
+              },
+            },
+          }
+        }
+        return {}
+      },
+    },
+  })
+
+  const searchSec = uiReg.searchSections[0]
+  const res = await searchSec.search({
+    keyword: "小卖部",
+    page: 1,
+    pageSize: 24,
+    filters: { driveType: "all" },
+    sort: "default",
+  })
+  await new Promise((r) => setTimeout(r, 15))
+
+  const cards = searchSec.previewTransform(res.items)
+  assert.equal(cards.length, 1, "Filters out unrelated synopsis-only drives and keeps genuine title match")
+  assert.equal(cards[0].driveType, "115")
+  assert.equal(cards[0].displayTitle, "云边有个小卖部")
+
+  const renderedCard = searchSec.previewItemComponent.setup({
+    item: cards[0],
+    mode: "preview",
+    isMobile: false,
+  })()
+  assert.ok(renderedCard.props.poster.startsWith("/api/media/image?url="))
+  assert.ok(decodeURIComponent(renderedCard.props.poster).endsWith("/t/p/w342/yunbian2024.jpg"))
+
+  uiReg.dispose()
 })

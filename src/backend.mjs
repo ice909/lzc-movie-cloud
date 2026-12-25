@@ -1,4 +1,5 @@
 import {
+  INVALID_CREDENTIAL_MESSAGE,
   PROVIDERS,
   PROVIDER_LABELS,
   allocateMovieVariantLabels,
@@ -12,6 +13,7 @@ import {
   fileExt,
   fileStem,
   filterVideoFiles,
+  formatCredentialImportError,
   isBonusOrAdFile,
   isSupportedProvider,
   isVideoFilename,
@@ -22,6 +24,7 @@ import {
   parseStrmSignedParams,
   providerLabel,
   resolveAccountIdentity,
+  sanitizeManualCredential,
   sanitizeRelDir,
   stripSeasonSuffix,
   toAccountStatus,
@@ -52,7 +55,7 @@ import {
   transferQuarkShare,
   verifyQuarkCookie,
 } from "./providers/quark.mjs"
-import { searchCloudResources, sortCloudSearchResults, verifySearchHits } from "./search.mjs"
+import { searchCloudResources, sortCloudSearchResults } from "./search.mjs"
 
 const KV_LEGACY_ACCOUNTS = "accounts:v2"
 const KV_ACCOUNT_PREFIX = "account:v2:"
@@ -1252,7 +1255,7 @@ function writeCacheJson(key, value, ttlSec = POSTER_CACHE_TTL_SEC) {
 }
 
 const POSTER_TITLE_PREFIX_RE =
-  /^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/
+  /^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/
 const LEADING_SYMBOL_RE = /^[^\p{L}\p{N}]+/u
 
 function stripTitleDecorAndPrefix(text) {
@@ -1893,17 +1896,29 @@ export default {
       const provider = String(payload?.provider || "").trim()
       const credential = String(payload?.cookie || payload?.token || "").trim()
       const refreshToken = String(payload?.refreshToken || "").trim()
-      if (!isSupportedProvider(provider)) throw new Error(`不支持的网盘类型: ${provider}`)
+      if (!isSupportedProvider(provider)) {
+        return { ok: false, error: `不支持的网盘类型: ${provider}` }
+      }
+
+      const cleanCred = sanitizeManualCredential(provider, credential)
+      const cleanRefresh = refreshToken ? sanitizeManualCredential("guangya", refreshToken) : ""
+      if (!cleanCred && !(provider === "guangya" && cleanRefresh)) {
+        return { ok: false, error: INVALID_CREDENTIAL_MESSAGE }
+      }
 
       const prevAcc = getProviderAccount(provider)
-      let account
-      if (provider === "quark") account = await verifyQuarkCookie(credential)
-      else if (provider === "115") account = await verifyPan115Cookie(credential)
-      else account = await verifyGuangyaToken(credential, refreshToken)
-      const saved = saveAccount(provider, account)
-      const nextAcc = getProviderAccount(provider)
-      reconcileProviderAccountVisibility(provider, prevAcc, nextAcc)
-      return { ...saved, accounts: getAccountStatuses() }
+      try {
+        let account
+        if (provider === "quark") account = await verifyQuarkCookie(cleanCred)
+        else if (provider === "115") account = await verifyPan115Cookie(cleanCred)
+        else account = await verifyGuangyaToken(cleanCred, cleanRefresh)
+        const saved = saveAccount(provider, account)
+        const nextAcc = getProviderAccount(provider)
+        reconcileProviderAccountVisibility(provider, prevAcc, nextAcc)
+        return { ok: true, ...saved, accounts: getAccountStatuses() }
+      } catch (err) {
+        return { ok: false, error: formatCredentialImportError(err) }
+      }
     },
 
     async logoutAccount(payload) {
@@ -2089,33 +2104,6 @@ export default {
         activeJobs,
         ...(effectiveKeyword !== rawKeyword ? { resolvedKeyword: effectiveKeyword } : {}),
       }
-    },
-
-    async verifyHits(payload) {
-      const rawItems = Array.isArray(payload?.items) ? payload.items.slice(0, 8) : []
-      if (rawItems.length === 0) return { alive: [], dead: [] }
-      const inputKeys = new Set(rawItems.map((it) => String(it?.shareKey || "").trim()).filter(Boolean))
-      const verified = await verifySearchHits(rawItems, {
-        getCache: readCacheJson,
-        putCache: writeCacheJson,
-        onDeadLink: markShareDeadLink,
-        accounts: {
-          quark: getProviderAccount("quark"),
-          guangya: getProviderAccount("guangya"),
-        },
-        maxVerify: 8,
-        timeoutMs: 2200,
-      })
-      const survivingKeys = new Set()
-      const alive = []
-      for (const item of verified) {
-        const key = String(item?.shareKey || "").trim()
-        if (!key) continue
-        survivingKeys.add(key)
-        if (item.verified) alive.push(key)
-      }
-      const dead = [...inputKeys].filter((k) => !survivingKeys.has(k))
-      return { alive, dead }
     },
 
     async resolvePosters(payload) {

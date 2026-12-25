@@ -65,6 +65,57 @@ export function isSupportedProvider(provider) {
   return PROVIDERS.includes(provider)
 }
 
+export const INVALID_CREDENTIAL_MESSAGE = "登录凭证无效或已过期，请重新获取"
+export const CREDENTIAL_NETWORK_ERROR_MESSAGE = "网络连接异常，请稍后重试"
+
+export function sanitizeManualCredential(provider, raw) {
+  let cleaned = String(raw || "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim()
+  if (!cleaned) return ""
+
+  if (provider === "guangya") {
+    cleaned = cleaned
+      .replace(/^authorization\s*:\s*/i, "")
+      .replace(/^bearer\s+/i, "")
+      .trim()
+    if (!cleaned || !/^[\x21-\x7e]{6,}$/.test(cleaned)) {
+      return ""
+    }
+    return cleaned
+  }
+
+  cleaned = cleaned.replace(/^cookie\s*:\s*/i, "").trim()
+  if (!cleaned) return ""
+  const hasAsciiCookiePair = cleaned
+    .split(";")
+    .some((part) => /^[A-Za-z0-9_.$@-]+=\S+/.test(part.trim()))
+  if (!hasAsciiCookiePair) {
+    return ""
+  }
+  return cleaned
+}
+
+export function formatCredentialImportError(err) {
+  const raw = String(err?.response?.data?.error || err?.message || err || "").trim()
+  if (!raw) return INVALID_CREDENTIAL_MESSAGE
+  if (raw === INVALID_CREDENTIAL_MESSAGE || raw === CREDENTIAL_NETWORK_ERROR_MESSAGE) {
+    return raw
+  }
+  if (raw.startsWith("不支持的网盘类型")) {
+    return raw
+  }
+  if (
+    /timeout|timed\s*out|deadline\s*exceeded|no\s*such\s*host|dial\s*tcp|connection\s*refused|network\s*error|网络连接异常|网络超时/i.test(
+      raw
+    )
+  ) {
+    return CREDENTIAL_NETWORK_ERROR_MESSAGE
+  }
+  return INVALID_CREDENTIAL_MESSAGE
+}
+
 export function parseTelegramChannelList(raw) {
   if (Array.isArray(raw)) {
     const list = [...new Set(raw.map((s) => String(s || "").trim()).filter((s) => /^[A-Za-z0-9_]{3,64}$/.test(s)))]
@@ -431,8 +482,8 @@ export function cleanMediaTitle(raw) {
     .replace(/^(?:(?:豆瓣\s*)?(?:TOP|NO\.?)\s*\d+\s*[-._、\s]*|\d{1,3}\s*[.、]\s*)/i, "")
     .replace(/^[A-Za-z]\s*[丨|｜]\s*/, "")
     .replace(/^[A-Za-z]\s+(?=[\u4e00-\u9fff])/, "")
-    .replace(/^(?:电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|名称|片名|标题|分享)\s*[:：丨|｜\-]\s*/i, "")
-    .replace(/^(?:电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|名称|片名|标题|分享)\s*[:：丨|｜\-]\s*/i, "")
+    .replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|分享)\s*[:：丨|｜\-]\s*/i, "")
+    .replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|分享)\s*[:：丨|｜\-]\s*/i, "")
 
   const bookGuillemet = /^[\u4e00-\u9fff]{2,6}《([^》]{2,40})》/.exec(s)
   if (bookGuillemet?.[1]) {

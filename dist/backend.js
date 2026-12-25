@@ -84,6 +84,42 @@ function providerLabel(provider) {
 function isSupportedProvider(provider) {
   return PROVIDERS.includes(provider);
 }
+var INVALID_CREDENTIAL_MESSAGE = "登录凭证无效或已过期，请重新获取";
+var CREDENTIAL_NETWORK_ERROR_MESSAGE = "网络连接异常，请稍后重试";
+function sanitizeManualCredential(provider, raw) {
+  let cleaned = String(raw || "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, "").replace(/[\r\n\t]+/g, " ").trim();
+  if (!cleaned) return "";
+  if (provider === "guangya") {
+    cleaned = cleaned.replace(/^authorization\s*:\s*/i, "").replace(/^bearer\s+/i, "").trim();
+    if (!cleaned || !/^[\x21-\x7e]{6,}$/.test(cleaned)) {
+      return "";
+    }
+    return cleaned;
+  }
+  cleaned = cleaned.replace(/^cookie\s*:\s*/i, "").trim();
+  if (!cleaned) return "";
+  const hasAsciiCookiePair = cleaned.split(";").some((part) => /^[A-Za-z0-9_.$@-]+=\S+/.test(part.trim()));
+  if (!hasAsciiCookiePair) {
+    return "";
+  }
+  return cleaned;
+}
+function formatCredentialImportError(err) {
+  const raw = String(err?.response?.data?.error || err?.message || err || "").trim();
+  if (!raw) return INVALID_CREDENTIAL_MESSAGE;
+  if (raw === INVALID_CREDENTIAL_MESSAGE || raw === CREDENTIAL_NETWORK_ERROR_MESSAGE) {
+    return raw;
+  }
+  if (raw.startsWith("不支持的网盘类型")) {
+    return raw;
+  }
+  if (/timeout|timed\s*out|deadline\s*exceeded|no\s*such\s*host|dial\s*tcp|connection\s*refused|network\s*error|网络连接异常|网络超时/i.test(
+    raw
+  )) {
+    return CREDENTIAL_NETWORK_ERROR_MESSAGE;
+  }
+  return INVALID_CREDENTIAL_MESSAGE;
+}
 function parseTelegramChannelList(raw) {
   if (Array.isArray(raw)) {
     const list = [...new Set(raw.map((s) => String(s || "").trim()).filter((s) => /^[A-Za-z0-9_]{3,64}$/.test(s)))];
@@ -383,7 +419,7 @@ function cleanMediaTitle(raw) {
       break;
     }
   }
-  let s = withoutSynopsis.replace(/[\u{10000}-\u{10FFFF}\u2600-\u27BF\uFE0F\u200D]/gu, " ").replace(/\([^)]*\)|（[^）]*）|\[.*?\]|【.*?】/g, " ").trim().replace(/^(?:\d+\s*_\s*|\d{5,}\s*[-._]\s*)/, "").replace(/^(?:(?:豆瓣\s*)?(?:TOP|NO\.?)\s*\d+\s*[-._、\s]*|\d{1,3}\s*[.、]\s*)/i, "").replace(/^[A-Za-z]\s*[丨|｜]\s*/, "").replace(/^[A-Za-z]\s+(?=[\u4e00-\u9fff])/, "").replace(/^(?:电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|名称|片名|标题|分享)\s*[:：丨|｜\-]\s*/i, "").replace(/^(?:电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|名称|片名|标题|分享)\s*[:：丨|｜\-]\s*/i, "");
+  let s = withoutSynopsis.replace(/[\u{10000}-\u{10FFFF}\u2600-\u27BF\uFE0F\u200D]/gu, " ").replace(/\([^)]*\)|（[^）]*）|\[.*?\]|【.*?】/g, " ").trim().replace(/^(?:\d+\s*_\s*|\d{5,}\s*[-._]\s*)/, "").replace(/^(?:(?:豆瓣\s*)?(?:TOP|NO\.?)\s*\d+\s*[-._、\s]*|\d{1,3}\s*[.、]\s*)/i, "").replace(/^[A-Za-z]\s*[丨|｜]\s*/, "").replace(/^[A-Za-z]\s+(?=[\u4e00-\u9fff])/, "").replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|分享)\s*[:：丨|｜\-]\s*/i, "").replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|分享)\s*[:：丨|｜\-]\s*/i, "");
   const bookGuillemet = /^[\u4e00-\u9fff]{2,6}《([^》]{2,40})》/.exec(s);
   if (bookGuillemet?.[1]) {
     s = bookGuillemet[1].trim();
@@ -1575,7 +1611,7 @@ async function transferGuangyaShare(account, { shareId, password = "", rootDirNa
   }
   const fileIds = rawList.map((it) => gyStr(it.fileId) || gyStr(it.id) || gyStr(it.fid)).filter(Boolean);
   if (fileIds.length === 0) {
-    throw new Error("光鸭分享内没有可转存的文件");
+    throw new Error("该分享已失效，文件已被分享者删除");
   }
   let rootId = account.transferRootName === desiredRootName ? gyStr(account.transferRootId) : "";
   if (rootId) {
@@ -2398,7 +2434,7 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
   const snapRoot = await pan115SnapShareDir(cookie, shareId, password || "", "0");
   const snapList = snapRoot.items;
   if (snapList.length === 0) {
-    throw new Error("115 分享内没有可接收的文件");
+    throw new Error("该分享已失效，文件已被分享者删除");
   }
   pan115ThrowSnapWarningError(pan115InspectSnapWarning(snapList));
   if (snapList.length === 1) {
@@ -2426,7 +2462,7 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
     if (id && id !== "0") fileIds.push(id);
   }
   if (fileIds.length === 0) {
-    throw new Error("115 分享内没有可接收的文件");
+    throw new Error("该分享已失效，文件已被分享者删除");
   }
   const shareTitle = snapRoot.shareTitle || title || shareId;
   const effectiveRootName = p115SanitizeFolderName(rootDirName || "懒猫影视转存", 60) || "懒猫影视转存";
@@ -2861,6 +2897,13 @@ async function listQuarkDirEntries(cookie, parentFid = "0") {
   }
   return out;
 }
+function normalizeQuarkWriteError(rawMessage, fallbackText, code = 0) {
+  const msg = String(rawMessage || "").trim();
+  if (Number(code) === 41020 || /capacity\s*limit|space\s*limit|quota|容量不足|空间不足|容量已满|空间已满|超出容量/i.test(msg)) {
+    return "夸克网盘剩余空间不足，请清理或扩容后再试";
+  }
+  return msg || fallbackText;
+}
 async function ensureFolder(cookie, parentFid, dirName) {
   const cleanName = sanitizePathSegment(dirName, 80) || "懒猫影视转存";
   const listUrl = `${DRIVE_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(parentFid)}&_page=1&_size=200&_sort=file_name:asc`;
@@ -2881,7 +2924,9 @@ async function ensureFolder(cookie, parentFid, dirName) {
   const retryData = await retryResp.json();
   const retryExisting = (retryData?.data?.list || []).find((f) => f.dir && f.file_name === cleanName);
   if (retryExisting?.fid) return retryExisting.fid;
-  throw new Error(createData?.message || `创建夸克目录 ${cleanName} 失败`);
+  throw new Error(
+    normalizeQuarkWriteError(createData?.message, `创建夸克目录 ${cleanName} 失败`, createData?.code)
+  );
 }
 async function listQuarkFilesRecursive(account, rootDirFid, maxDepth = 6, maxFiles = 2e3) {
   const cookie = account.cookie;
@@ -2937,6 +2982,9 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
   const stData = await stResp.json();
   const stoken = stData?.data?.stoken;
   if (!stResp.ok || stData?.code !== 0 || !stoken) {
+    if (Number(stData?.code) === 41038 || /没有被分享/.test(String(stData?.message || ""))) {
+      throw new Error("该分享已失效，文件已被分享者删除");
+    }
     throw new Error(stData?.message || "获取夸克分享令牌失败（可能已失效或密码错误）");
   }
   const shareTitle = stData?.data?.title || title || shareId;
@@ -2952,7 +3000,7 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
     if (list.length < 100) break;
   }
   if (shareItems.length === 0) {
-    throw new Error("夸克分享内没有可转存的文件");
+    throw new Error("该分享已失效，文件已被分享者删除");
   }
   let hasDirOrPlayable = false;
   let hasOnlyISO = false;
@@ -3039,7 +3087,7 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
     if (existingVideos.length > 0) {
       return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos };
     }
-    throw new Error(saveData?.message || "夸克转存提交失败");
+    throw new Error(normalizeQuarkWriteError(saveData?.message, "夸克转存提交失败", saveData?.code));
   }
   const taskId = saveData?.data?.task_id;
   if (taskId) {
@@ -3054,7 +3102,13 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
         if (existingVideos.length > 0) {
           return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos };
         }
-        throw new Error(tData?.data?.message || "夸克转存任务失败");
+        throw new Error(
+          normalizeQuarkWriteError(
+            tData?.data?.message || tData?.message,
+            "夸克转存任务失败",
+            tData?.code
+          )
+        );
       }
       host.sleep(600);
     }
@@ -3136,7 +3190,7 @@ var SIZE_VALUE_RE = /(\d+(?:\.\d+)?)\s*(TB|GB|MB|G|M)(?![a-z0-9]|\s*\/\s*s\b)/i;
 var LABELED_SIZE_RE = new RegExp("(?:大小|体积|容量)\\s*[:：]?\\s*" + SIZE_VALUE_RE.source, "i");
 var STANDALONE_SIZE_RE = new RegExp("(?:^|[^a-z0-9])" + SIZE_VALUE_RE.source, "i");
 var PASSWORD_RE = /(?:提取码|访问码|密码|receive_code|password|pwd)\s*[:：=\s]\s*([A-Za-z0-9]{4})\b/i;
-var TITLE_PREFIX_RE = /^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/;
+var TITLE_PREFIX_RE = /^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/;
 var LEADING_DECORATION_RE = /^[^\p{L}\p{N}《「【（(]+/u;
 var SYNOPSIS_MARKER_RE = /(?:剧情简介|内容简介|故事简介|简介|剧情)\s*[:：]/;
 var PROSE_RE = /[。！？!?]|[，,].*[，,]|讲述了|故事发生在|故事围绕|(?:本剧|该片|影片)讲述/;
@@ -3874,177 +3928,6 @@ async function searchCloudResources({
     tgCooldownSkipped,
     driveCounts
   };
-}
-var VERIFY_ALIVE_TTL_SEC = 1800;
-var VERIFY_DEAD_TTL_SEC = 7200;
-var QUARK_DEAD_CODES = /* @__PURE__ */ new Set([41004, 41008, 41010, 41011, 41012]);
-function parse115VerifyBody(body) {
-  if (!body) return null;
-  let data;
-  try {
-    data = typeof body === "string" ? JSON.parse(body) : body;
-  } catch {
-    return null;
-  }
-  if (data?.state) {
-    const si = data?.data?.shareinfo || {};
-    const shareState = Number(si.share_state ?? 0);
-    const forbid = String(si.forbid_reason || "").trim();
-    const vio = Number(si.have_vio_file || 0);
-    const exp = Number(si.expire_time || 0);
-    const nowSec = Math.floor(Date.now() / 1e3);
-    if (shareState !== 0 && shareState !== 1 || forbid || vio !== 0 || exp > 0 && exp < nowSec) {
-      return false;
-    }
-    return true;
-  }
-  const msg = String(data?.error || data?.message || data?.msg || "");
-  if (/提取码|访问码|接收码|密码|频繁|限流|登录|超时|繁忙/i.test(msg)) return null;
-  if (/取消|失效|不存在|过期|删除|违规|禁止/i.test(msg)) return false;
-  return null;
-}
-function parseQuarkVerifyBody(body) {
-  if (!body) return null;
-  let data;
-  try {
-    data = typeof body === "string" ? JSON.parse(body) : body;
-  } catch {
-    return null;
-  }
-  if (data?.code === 0 && data?.data?.stoken) return true;
-  const code = Number(data?.code || 0);
-  const msg = String(data?.message || data?.msg || "");
-  if (/提取码|访问码|密码|频繁|限流|超时|繁忙/i.test(msg)) return null;
-  if (QUARK_DEAD_CODES.has(code) || /取消|失效|不存在|过期|删除|违规|冻结/i.test(msg)) return false;
-  return null;
-}
-function parseGuangyaVerifyBody(body) {
-  if (!body) return null;
-  let data;
-  try {
-    data = typeof body === "string" ? JSON.parse(body) : body;
-  } catch {
-    return null;
-  }
-  if (data?.data?.accessToken) return true;
-  const msg = String(data?.error || data?.msg || data?.message || "");
-  if (!msg || /频繁|限流|超时|网络|繁忙|登录|token/i.test(msg)) return null;
-  if (/取消|失效|不存在|过期|删除|违规|not\s*found/i.test(msg)) return false;
-  return null;
-}
-async function verifySearchHits(items, { getCache = null, putCache = null, onDeadLink = null, accounts = {}, maxVerify = 8, timeoutMs = 2200 } = {}) {
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const limit = Math.max(0, Math.min(MAX_BATCH_REQUESTS, Number(maxVerify) || 8));
-  const results = items.map((it) => ({ ...it }));
-  const deadIndices = /* @__PURE__ */ new Set();
-  const pending = [];
-  for (let i = 0; i < results.length; i++) {
-    const it = results[i];
-    if (!it || !it.shareKey) continue;
-    const cacheKey = `cloud:verify:v1:${it.shareKey}|${it.password || ""}`;
-    const cached = typeof getCache === "function" ? getCache(cacheKey) : null;
-    if (cached && typeof cached === "object" && typeof cached.alive === "boolean") {
-      if (!cached.alive) {
-        deadIndices.add(i);
-      } else {
-        results[i].verified = true;
-      }
-      continue;
-    }
-    if (pending.length >= limit || it.warning || it.transferred) continue;
-    if (it.driveType === "115" && it.shareId) {
-      pending.push({
-        idx: i,
-        cacheKey,
-        kind: "115",
-        req: {
-          url: `https://webapi.115.com/share/snap?share_code=${encodeURIComponent(it.shareId)}&receive_code=${encodeURIComponent(it.password || "")}&cid=0&limit=10&offset=0`,
-          method: "GET",
-          timeoutMs,
-          headers: { "User-Agent": SEARCH_UA, Referer: "https://115.com/" }
-        }
-      });
-    } else if (it.driveType === "quark" && it.shareId) {
-      const headers = {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/plain, */*",
-        Referer: "https://pan.quark.cn/",
-        Origin: "https://pan.quark.cn",
-        "User-Agent": SEARCH_UA
-      };
-      if (accounts?.quark?.cookie) headers.Cookie = accounts.quark.cookie;
-      pending.push({
-        idx: i,
-        cacheKey,
-        kind: "quark",
-        req: {
-          url: "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
-          method: "POST",
-          timeoutMs,
-          headers,
-          body: { pwd_id: it.shareId, passcode: it.password || "" }
-        }
-      });
-    } else if (it.driveType === "guangya" && it.shareId) {
-      const headers = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent": SEARCH_UA
-      };
-      if (accounts?.guangya?.accessToken) {
-        headers.Authorization = `Bearer ${accounts.guangya.accessToken}`;
-      }
-      pending.push({
-        idx: i,
-        cacheKey,
-        kind: "guangya",
-        req: {
-          url: "https://api.guangyapan.com/userres/v1/get_share_access_token",
-          method: "POST",
-          timeoutMs,
-          headers,
-          body: { shareId: it.shareId }
-        }
-      });
-    }
-  }
-  if (pending.length > 0 && typeof host?.fetch === "function") {
-    try {
-      const resps = await host.fetch(pending.map((p) => p.req));
-      for (let j = 0; j < pending.length; j++) {
-        const entry = pending[j];
-        const res = resps?.[j];
-        if (!res || !res.ok && !res.status) continue;
-        let rawBody = "";
-        try {
-          rawBody = typeof res.text === "function" ? await res.text() : String(res.body || "");
-        } catch {
-          continue;
-        }
-        let alive = null;
-        if (entry.kind === "115") alive = parse115VerifyBody(rawBody);
-        else if (entry.kind === "quark") alive = parseQuarkVerifyBody(rawBody);
-        else if (entry.kind === "guangya") alive = parseGuangyaVerifyBody(rawBody);
-        if (alive === true) {
-          results[entry.idx].verified = true;
-          if (typeof putCache === "function") {
-            putCache(entry.cacheKey, { alive: true }, VERIFY_ALIVE_TTL_SEC);
-          }
-        } else if (alive === false) {
-          deadIndices.add(entry.idx);
-          if (typeof putCache === "function") {
-            putCache(entry.cacheKey, { alive: false }, VERIFY_DEAD_TTL_SEC);
-          }
-          if (typeof onDeadLink === "function") {
-            const it = results[entry.idx];
-            onDeadLink(it.driveType, it.shareId, "search liveness check failed");
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  return results.filter((_, idx) => !deadIndices.has(idx));
 }
 
 // src/backend.mjs
@@ -5123,7 +5006,7 @@ function writeCacheJson(key, value, ttlSec = POSTER_CACHE_TTL_SEC) {
   } catch {
   }
 }
-var POSTER_TITLE_PREFIX_RE = /^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/;
+var POSTER_TITLE_PREFIX_RE = /^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|影视|电影|剧集|电视剧|连续剧|网剧|短剧|动漫|动画|番剧|国漫|日漫|综艺|纪录片|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧)\s*[:：]\s*/;
 var LEADING_SYMBOL_RE = /^[^\p{L}\p{N}]+/u;
 function stripTitleDecorAndPrefix(text) {
   return String(text || "").trim().replace(LEADING_SYMBOL_RE, "").replace(POSTER_TITLE_PREFIX_RE, "").replace(LEADING_SYMBOL_RE, "").replace(POSTER_TITLE_PREFIX_RE, "").trim();
@@ -5690,16 +5573,27 @@ var backend_default = {
       const provider = String(payload?.provider || "").trim();
       const credential = String(payload?.cookie || payload?.token || "").trim();
       const refreshToken = String(payload?.refreshToken || "").trim();
-      if (!isSupportedProvider(provider)) throw new Error(`不支持的网盘类型: ${provider}`);
+      if (!isSupportedProvider(provider)) {
+        return { ok: false, error: `不支持的网盘类型: ${provider}` };
+      }
+      const cleanCred = sanitizeManualCredential(provider, credential);
+      const cleanRefresh = refreshToken ? sanitizeManualCredential("guangya", refreshToken) : "";
+      if (!cleanCred && !(provider === "guangya" && cleanRefresh)) {
+        return { ok: false, error: INVALID_CREDENTIAL_MESSAGE };
+      }
       const prevAcc = getProviderAccount(provider);
-      let account;
-      if (provider === "quark") account = await verifyQuarkCookie(credential);
-      else if (provider === "115") account = await verifyPan115Cookie(credential);
-      else account = await verifyGuangyaToken(credential, refreshToken);
-      const saved = saveAccount(provider, account);
-      const nextAcc = getProviderAccount(provider);
-      reconcileProviderAccountVisibility(provider, prevAcc, nextAcc);
-      return { ...saved, accounts: getAccountStatuses() };
+      try {
+        let account;
+        if (provider === "quark") account = await verifyQuarkCookie(cleanCred);
+        else if (provider === "115") account = await verifyPan115Cookie(cleanCred);
+        else account = await verifyGuangyaToken(cleanCred, cleanRefresh);
+        const saved = saveAccount(provider, account);
+        const nextAcc = getProviderAccount(provider);
+        reconcileProviderAccountVisibility(provider, prevAcc, nextAcc);
+        return { ok: true, ...saved, accounts: getAccountStatuses() };
+      } catch (err) {
+        return { ok: false, error: formatCredentialImportError(err) };
+      }
     },
     async logoutAccount(payload) {
       const provider = String(payload?.provider || "").trim();
@@ -5866,32 +5760,6 @@ var backend_default = {
         activeJobs,
         ...effectiveKeyword !== rawKeyword ? { resolvedKeyword: effectiveKeyword } : {}
       };
-    },
-    async verifyHits(payload) {
-      const rawItems = Array.isArray(payload?.items) ? payload.items.slice(0, 8) : [];
-      if (rawItems.length === 0) return { alive: [], dead: [] };
-      const inputKeys = new Set(rawItems.map((it) => String(it?.shareKey || "").trim()).filter(Boolean));
-      const verified = await verifySearchHits(rawItems, {
-        getCache: readCacheJson,
-        putCache: writeCacheJson,
-        onDeadLink: markShareDeadLink,
-        accounts: {
-          quark: getProviderAccount("quark"),
-          guangya: getProviderAccount("guangya")
-        },
-        maxVerify: 8,
-        timeoutMs: 2200
-      });
-      const survivingKeys = /* @__PURE__ */ new Set();
-      const alive = [];
-      for (const item of verified) {
-        const key = String(item?.shareKey || "").trim();
-        if (!key) continue;
-        survivingKeys.add(key);
-        if (item.verified) alive.push(key);
-      }
-      const dead = [...inputKeys].filter((k) => !survivingKeys.has(k));
-      return { alive, dead };
     },
     async resolvePosters(payload) {
       const rawItems = Array.isArray(payload?.items) ? payload.items.slice(0, MAX_POSTER_LOOKUPS_PER_SEARCH) : [];

@@ -701,7 +701,7 @@ export async function transferPan115Share(account, { shareId, password = "", roo
   const snapRoot = await pan115SnapShareDir(cookie, shareId, password || "", "0")
   const snapList = snapRoot.items
   if (snapList.length === 0) {
-    throw new Error("115 分享内没有可接收的文件")
+    throw new Error("该分享已失效，文件已被分享者删除")
   }
 
   pan115ThrowSnapWarningError(pan115InspectSnapWarning(snapList))
@@ -733,7 +733,7 @@ export async function transferPan115Share(account, { shareId, password = "", roo
     if (id && id !== "0") fileIds.push(id)
   }
   if (fileIds.length === 0) {
-    throw new Error("115 分享内没有可接收的文件")
+    throw new Error("该分享已失效，文件已被分享者删除")
   }
 
   const shareTitle = snapRoot.shareTitle || title || shareId

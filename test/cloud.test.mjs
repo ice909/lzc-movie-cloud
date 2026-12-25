@@ -648,7 +648,8 @@ test("built dist/backend.js runs end-to-end 115 workflow in QuickJS-like sandbox
     isMobile: false,
   })()
   assert.equal(previewCard.type, HostPosterCardStub)
-  assert.equal(previewCard.props.poster, "https://image.tmdb.org/t/p/w500/dune2.jpg")
+  assert.ok(previewCard.props.poster.startsWith("/api/media/image?url="))
+  assert.ok(decodeURIComponent(previewCard.props.poster).endsWith("/t/p/w342/dune2.jpg"))
   assert.equal(previewCard.props.badge, "夸克")
   assert.equal(previewCard.props.meta, "4K")
   assert.equal(previewCard.props.loading, false)
@@ -657,6 +658,12 @@ test("built dist/backend.js runs end-to-end 115 workflow in QuickJS-like sandbox
     isMobile: false,
   })()
   assert.equal(listRow.type, "div")
+  assert.equal(listRow.children[1].children[0].children(), "转存")
+  const transferredListRow = searchSec.itemComponent.setup({
+    item: { ...page1Res.items[0], transferred: true, mediaId: 101 },
+    isMobile: false,
+  })()
+  assert.equal(transferredListRow.children[1].children[0].children(), "播放")
   await previewCard.props.onClick()
   assert.equal(openedDialogs.length, 1)
   assert.match(openedDialogs[0].title, /夸克网盘登录/)

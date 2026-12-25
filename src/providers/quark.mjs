@@ -268,6 +268,17 @@ export async function listQuarkFolders(account, parentFid = "0", preferredName =
   return folders
 }
 
+function normalizeQuarkWriteError(rawMessage, fallbackText, code = 0) {
+  const msg = String(rawMessage || "").trim()
+  if (
+    Number(code) === 41020 ||
+    /capacity\s*limit|space\s*limit|quota|容量不足|空间不足|容量已满|空间已满|超出容量/i.test(msg)
+  ) {
+    return "夸克网盘剩余空间不足，请清理或扩容后再试"
+  }
+  return msg || fallbackText
+}
+
 async function ensureFolder(cookie, parentFid, dirName) {
   const cleanName = sanitizePathSegment(dirName, 80) || "懒猫影视转存"
   const listUrl = `${DRIVE_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(parentFid)}&_page=1&_size=200&_sort=file_name:asc`
@@ -292,7 +303,9 @@ async function ensureFolder(cookie, parentFid, dirName) {
   const retryExisting = (retryData?.data?.list || []).find((f) => f.dir && f.file_name === cleanName)
   if (retryExisting?.fid) return retryExisting.fid
 
-  throw new Error(createData?.message || `创建夸克目录 ${cleanName} 失败`)
+  throw new Error(
+    normalizeQuarkWriteError(createData?.message, `创建夸克目录 ${cleanName} 失败`, createData?.code)
+  )
 }
 
 export async function listQuarkFilesRecursive(account, rootDirFid, maxDepth = 6, maxFiles = 2000) {
@@ -354,6 +367,9 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
   const stData = await stResp.json()
   const stoken = stData?.data?.stoken
   if (!stResp.ok || stData?.code !== 0 || !stoken) {
+    if (Number(stData?.code) === 41038 || /没有被分享/.test(String(stData?.message || ""))) {
+      throw new Error("该分享已失效，文件已被分享者删除")
+    }
     throw new Error(stData?.message || "获取夸克分享令牌失败（可能已失效或密码错误）")
   }
   const shareTitle = stData?.data?.title || title || shareId
@@ -371,7 +387,7 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
     if (list.length < 100) break
   }
   if (shareItems.length === 0) {
-    throw new Error("夸克分享内没有可转存的文件")
+    throw new Error("该分享已失效，文件已被分享者删除")
   }
 
   // Pre-check pure ISO / archive shares before saving into user's Quark drive
@@ -473,7 +489,7 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
     if (existingVideos.length > 0) {
       return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos }
     }
-    throw new Error(saveData?.message || "夸克转存提交失败")
+    throw new Error(normalizeQuarkWriteError(saveData?.message, "夸克转存提交失败", saveData?.code))
   }
 
   // 5. Poll save task (up to 30 retries x 600ms, matching original cloudhub)
@@ -490,7 +506,13 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
         if (existingVideos.length > 0) {
           return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos }
         }
-        throw new Error(tData?.data?.message || "夸克转存任务失败")
+        throw new Error(
+          normalizeQuarkWriteError(
+            tData?.data?.message || tData?.message,
+            "夸克转存任务失败",
+            tData?.code
+          )
+        )
       }
       host.sleep(600)
     }

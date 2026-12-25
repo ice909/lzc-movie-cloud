@@ -1,4 +1,9 @@
 import { defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
+import {
+  INVALID_CREDENTIAL_MESSAGE,
+  formatCredentialImportError,
+  sanitizeManualCredential,
+} from "./core.mjs"
 
 const DRIVE_LIST = [
   { key: "quark", label: "夸克网盘", short: "夸克", credentialLabel: "Cookie", qrPrompt: "请使用夸克 App 扫码登录" },
@@ -17,6 +22,26 @@ function defaultQrPrompt(driveType) {
 }
 
 const MAX_POSTER_ENRICH_BATCH = 6
+const RE_TMDB_POSTER_URL = new RegExp(
+  "^https://(image\\.tmdb\\.org|" +
+    ["tmdb", "services", "lazycat", "cloud"].join("\\.") +
+    ")(/t/p/)([^/]+)(/.+)$",
+  "i"
+)
+
+function toProxiedPosterUrl(rawUrl, size = "w342") {
+  const trimmed = String(rawUrl || "").trim()
+  if (!trimmed) return ""
+  if (trimmed.startsWith("lzc-local-image://")) {
+    return `/api/media/image?url=${encodeURIComponent(trimmed)}`
+  }
+  const m = RE_TMDB_POSTER_URL.exec(trimmed)
+  if (m) {
+    const rewritten = `https://${m[1]}${m[2]}${size}${m[4]}`
+    return `/api/media/image?url=${encodeURIComponent(rewritten)}`
+  }
+  return trimmed
+}
 
 function shareKeyOf(item) {
   if (item?.shareKey) return String(item.shareKey)
@@ -33,7 +58,7 @@ function normalizeTitleText(value) {
     )
     .replace(/[\(\[（【]\s*(?:19|20)\d{2}(?:\s*[-~至]\s*(?:19|20)\d{2})?\s*[\)\]）】]/g, " ")
     .replace(/^(?:【(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^】]{0,8}】|\[(?:夸克|115|光鸭|网盘|云盘|4k|蓝光)[^\]]{0,8}\])\s*/gi, " ")
-    .replace(/^(?:名称|片名|标题|资源名|剧名|影视|电影|剧集|电视剧|动漫|动画|夸克|115|光鸭)\s*[:：丨|｜\-]\s*/i, " ")
+    .replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|影视|电影|剧集|电视剧|动漫|动画|夸克|115|光鸭)\s*[:：丨|｜\-]\s*/i, " ")
     .replace(
       /(?:^|[\s._\-·|丨｜/\\])(?:4k|2160p|1080p|720p|uhd|fhd|remux|bluray|blu-ray|web-dl|webrip|hdr10\+?|hdr|dv|dovi|hevc|x265|x264|h\.?265|h\.?264|60fps|120fps|\d+(?:\.\d+)?\s*[tgm]b)\b.*$/i,
       " "
@@ -114,20 +139,14 @@ function summarizeStage(job) {
   return "准备中 15%"
 }
 
-const DEAD_LINK_ERROR_RE = /失效|不存在|已取消|已删除|违规|过期|空分享|无视频|未找到视频|404/i
-const DRIVE_LIMIT_ERROR_RE = /剩余空间不足|空间不足|容量不足|大小超过限制|开通会员|非会员.*限制/i
+const DEAD_LINK_ERROR_RE =
+  /失效|不存在|已取消|已删除|已被分享者删除|分享内没有|违规|过期|空分享|无视频|未找到视频|没有可生成\s*STRM|404/i
 
 function isDeadLinkErrorMessage(msg) {
   const s = String(msg || "")
   if (!s) return false
   if (/提取码|密码|登录|cookie|token|401|403|429|限流|频繁|超时/i.test(s)) return false
   return DEAD_LINK_ERROR_RE.test(s)
-}
-
-function isDriveLimitErrorMessage(msg) {
-  const s = String(msg || "")
-  if (!s) return false
-  return DRIVE_LIMIT_ERROR_RE.test(s)
 }
 
 function formatBytes(bytes) {
@@ -178,15 +197,12 @@ export function register(ctx) {
   const importedIndexByDrive = new Map()
   const importedRev = ref(0)
   const posterRequestedKeys = new Set()
-  // shareKey -> "alive" | "dead"
-  const verifiedStates = reactive({})
-  const verifyRequestedKeys = new Set()
   const activePollers = new Map()
   const searchCursorByKey = new Map()
   let disposed = false
   let accountDialogOpen = false
   let activeAccountDialog = null
-  let lastPreviewKeyword = ""
+  const lastPreviewKeyword = ref("")
 
   function queuePosterEnrichment(items, keyword) {
     if (!Array.isArray(items) || items.length === 0) return
@@ -253,6 +269,9 @@ export function register(ctx) {
       }
     }
 
+    // Pass 0: prioritize representative cards currently selected for the "全部" preview
+    const repKeys = new Set(currentReps.map((c) => shareKeyOf(c)))
+    runRoundRobinPass((entry) => repKeys.has(entry.key))
     // Pass 1: ensure every active drive gets its top uncovered (drive, title) sampled first
     runRoundRobinPass(
       (entry) =>
@@ -295,42 +314,6 @@ export function register(ctx) {
           // best-effort poster enrichment
         })
     }
-  }
-
-  function queueHitVerification(items) {
-    if (!Array.isArray(items) || items.length === 0) return
-    const batch = []
-    const seenKeys = new Set()
-    for (const item of items) {
-      if (batch.length >= 8) break
-      const key = shareKeyOf(item)
-      if (!key || seenKeys.has(key) || verifyRequestedKeys.has(key) || verifiedStates[key]) continue
-      if (item.verified || item.warning || item.transferred) continue
-      seenKeys.add(key)
-      verifyRequestedKeys.add(key)
-      batch.push({
-        shareKey: key,
-        driveType: String(item.driveType || ""),
-        shareId: String(item.shareId || ""),
-        password: String(item.password || ""),
-      })
-    }
-    if (batch.length === 0) return
-
-    ctx.plugin
-      .invoke("verifyHits", { items: batch })
-      .then((res) => {
-        if (disposed) return
-        for (const key of Array.isArray(res?.alive) ? res.alive : []) {
-          if (key) verifiedStates[key] = "alive"
-        }
-        for (const key of Array.isArray(res?.dead) ? res.dead : []) {
-          if (key) verifiedStates[key] = "dead"
-        }
-      })
-      .catch(() => {
-        // best-effort verification
-      })
   }
 
   function clearDriveImportedState(provider) {
@@ -418,21 +401,9 @@ export function register(ctx) {
     return DRIVE_LIST.filter((d) => accountsState[d.key]?.loggedIn).length
   }
 
-  function hasLowSpaceDrive() {
-    return DRIVE_LIST.some((d) => accountsState[d.key]?.loggedIn && accountsState[d.key]?.lowSpace)
-  }
-
   function accountToolbarAction() {
     const count = loggedInCount()
     if (count > 0) {
-      if (hasLowSpaceDrive()) {
-        return {
-          label: `账号 ${count}/${DRIVE_LIST.length} · 空间不足`,
-          tone: "primary",
-          dot: "primary",
-          onClick: () => openAccountDialog(),
-        }
-      }
       return {
         label: `账号 ${count}/${DRIVE_LIST.length}`,
         dot: "success",
@@ -519,14 +490,12 @@ export function register(ctx) {
         await ctx.navigation.openMediaDetail(id, media.itemType)
         return true
       }
-      ctx.ui.toast.info(`「${shortToastTitle(fallbackTitle)}」已入库`)
       return true
     }
     if (typeof ctx.navigation?.openMediaDetail === "function") {
       await ctx.navigation.openMediaDetail(id)
       return true
     }
-    ctx.ui.toast.info(`「${shortToastTitle(fallbackTitle)}」已入库`)
     return true
   }
 
@@ -538,35 +507,18 @@ export function register(ctx) {
 
   function pickFallbackForTransferFailure(errMsg, currentDriveType, fallbacks) {
     if (!Array.isArray(fallbacks) || fallbacks.length === 0) return null
-    if (isDeadLinkErrorMessage(errMsg)) {
-      const [nextItem, ...restFallbacks] = fallbacks
-      return {
-        nextItem,
-        restFallbacks,
-        toastMsg: `片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`,
-      }
+    if (!isDeadLinkErrorMessage(errMsg)) return null
+    const sameDriveIdx = fallbacks.findIndex(
+      (cand) => !currentDriveType || cand?.driveType === currentDriveType
+    )
+    if (sameDriveIdx < 0) return null
+    const nextItem = fallbacks[sameDriveIdx]
+    const restFallbacks = fallbacks.filter((_, idx) => idx !== sameDriveIdx)
+    return {
+      nextItem,
+      restFallbacks,
+      toastMsg: `片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`,
     }
-    if (isDriveLimitErrorMessage(errMsg)) {
-      const loggedInIdx = fallbacks.findIndex(
-        (cand) => cand?.driveType && cand.driveType !== currentDriveType && accountsState[cand.driveType]?.loggedIn
-      )
-      const diffDriveIdx =
-        loggedInIdx >= 0
-          ? loggedInIdx
-          : fallbacks.findIndex((cand) => cand?.driveType && cand.driveType !== currentDriveType)
-      if (diffDriveIdx >= 0) {
-        const nextItem = fallbacks[diffDriveIdx]
-        const restFallbacks = fallbacks.filter(
-          (_, idx) => idx !== diffDriveIdx && fallbacks[idx]?.driveType !== currentDriveType
-        )
-        return {
-          nextItem,
-          restFallbacks,
-          toastMsg: `${errMsg}，自动切换${driveShortLabel(nextItem.driveType)}备用源…`,
-        }
-      }
-    }
-    return null
   }
 
   function pollTransferJob(key, runId, fallbackTitle, opts = {}) {
@@ -600,7 +552,7 @@ export function register(ctx) {
             activePollers.delete(key)
             setGroupState({
               status: "done",
-              text: "立即播放",
+              text: "播放",
               progress: 100,
               mediaId,
             })
@@ -619,12 +571,8 @@ export function register(ctx) {
                 poster: String(job.result?.poster || ""),
               })
             }
-            const briefTitle = shortToastTitle(doneTitle)
             if (autoPlay && !disposed) {
-              ctx.ui.toast.success(`「${briefTitle}」已就绪，即将播放`)
               void openOrPlayImportedMedia(mediaId, doneTitle)
-            } else {
-              ctx.ui.toast.success(`「${briefTitle}」已就绪，可立即播放`)
             }
             return
           }
@@ -641,7 +589,6 @@ export function register(ctx) {
           }
           activePollers.delete(key)
           setGroupState(null)
-          ctx.ui.toast.info("影片已入库，索引完成后即可播放")
           return
         }
         if (job.status === "failed" || job.status === "cancelled") {
@@ -876,23 +823,37 @@ export function register(ctx) {
 
         async function handleManualImport() {
           const provider = activeTab.value
-          const val = manualCredential.value.trim()
-          if (!val || manualSubmitting.value) return
+          const drive = DRIVE_LIST.find((d) => d.key === provider) || DRIVE_LIST[0]
+          const rawVal = manualCredential.value.trim()
+          if (!rawVal || manualSubmitting.value) return
+          const cleanVal = sanitizeManualCredential(provider, rawVal)
+          if (!cleanVal) {
+            ctx.ui.toast.error(INVALID_CREDENTIAL_MESSAGE)
+            return
+          }
           manualSubmitting.value = true
           try {
-            const res = await ctx.plugin.invoke("importCookie", { provider, cookie: val, token: val })
+            const res = await ctx.plugin.invoke("importCookie", {
+              provider,
+              cookie: cleanVal,
+              token: cleanVal,
+            })
+            if (!res || res.ok === false || res.error) {
+              ctx.ui.toast.error(formatCredentialImportError(res?.error))
+              return
+            }
             if (res?.accounts) syncAccounts(res.accounts)
             else accountsState[provider] = { loggedIn: true, nickname: res?.nickname || "" }
             manualCredential.value = ""
             showManual.value = false
             clearQrPoll()
-            ctx.ui.toast.success(`${driveShortLabel(provider)}网盘登录成功`)
+            ctx.ui.toast.success(`${drive.label}登录成功`)
             if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
               closeDialog()
               options.onLoggedIn()
             }
           } catch (err) {
-            ctx.ui.toast.error(String(err?.message || "导入凭证失败"))
+            ctx.ui.toast.error(formatCredentialImportError(err))
           } finally {
             manualSubmitting.value = false
           }
@@ -1132,8 +1093,11 @@ export function register(ctx) {
       },
     })
 
+    const initialDrive = DRIVE_LIST.find((d) => d.key === initialProvider)
     dialogHandle = ctx.ui.openDialog({
-      title: options.initialProvider ? `${driveShortLabel(initialProvider)}网盘登录` : "网盘账号",
+      title: options.initialProvider
+        ? `${initialDrive?.label || `${driveShortLabel(initialProvider)}网盘`}登录`
+        : "网盘账号",
       component: DialogContent,
     })
     activeAccountDialog = dialogHandle
@@ -1235,8 +1199,8 @@ export function register(ctx) {
     const bucket = importedIndexByDrive.get(driveKey)
     if (!bucket) return null
 
-    const wantsCollection = /(?:合集|部曲)/.test(String(lastPreviewKeyword || ""))
-    const kwSeason = extractExplicitSeasonNumber(lastPreviewKeyword)
+    const wantsCollection = /(?:合集|部曲)/.test(String(lastPreviewKeyword.value || ""))
+    const kwSeason = extractExplicitSeasonNumber(lastPreviewKeyword.value)
     const cardSeason =
       kwSeason ||
       extractExplicitSeasonNumber(displayTitle) ||
@@ -1304,12 +1268,27 @@ export function register(ctx) {
     return rankSourceCandidate(card) + (cardHasPoster(card) ? 100 : 0)
   }
 
-  function scoreDriveRepresentative(card, idxInDrive, activeKw, consensusTitleKey) {
-    let score = rankSourceCandidate(card)
+  function titleKeywordMatchScore(tKey, activeKw) {
+    if (!activeKw || !tKey) return 0
+    if (tKey === activeKw) return 600
+    if (tKey.startsWith(activeKw)) return 320
+    if (tKey.includes(activeKw) || (tKey.length >= 2 && activeKw.includes(tKey))) return 220
+    return 0
+  }
+
+  function scoreDriveRepresentative(
+    card,
+    idxInDrive,
+    activeKw,
+    consensusTitleKey,
+    hasKeywordMatchedGroup = false
+  ) {
     const tKey = String(card?.__titleKey || "")
-    if (activeKw && tKey) {
-      if (tKey === activeKw) score += 600
-      else if (tKey.startsWith(activeKw)) score += 250
+    const kwScore = titleKeywordMatchScore(tKey, activeKw)
+    let score = rankSourceCandidate(card) + kwScore
+    // Never let an unrelated already-imported item (+10000) outrank a genuine title match
+    if (hasKeywordMatchedGroup && kwScore === 0) {
+      score -= 20000
     }
     if (consensusTitleKey && tKey === consensusTitleKey) {
       score += 150
@@ -1322,12 +1301,28 @@ export function register(ctx) {
     return score
   }
 
-  function pickOneRepresentativePerDrive(cards, activeKw, consensusTitleKey) {
+  function pickOneRepresentativePerDrive(cards, activeKw, consensusTitleKey, hasKeywordMatchedGroup = false) {
     if (cards.length <= 1) return cards
+
+    // Filter out unrelated CJK-titled synopsis-only false positives BEFORE bucketing by drive,
+    // so even an already-transferred unrelated show (+10000) cannot hijack a drive's representative slot.
+    let pool = cards
+    if (hasKeywordMatchedGroup && /[\u4e00-\u9fff]/.test(activeKw)) {
+      const relevant = cards.filter((card) => {
+        const tKey = String(card?.__titleKey || "")
+        if (titleKeywordMatchScore(tKey, activeKw) > 0) return true
+        return !/[\u4e00-\u9fff]/.test(tKey)
+      })
+      if (relevant.length > 0) {
+        pool = relevant
+      }
+    }
+    if (pool.length <= 1) return pool
+
     const driveBuckets = new Map()
     const firstDriveIdx = new Map()
 
-    cards.forEach((card, idx) => {
+    pool.forEach((card, idx) => {
       const driveKey = String(card?.driveType || "other").trim() || "other"
       if (!driveBuckets.has(driveKey)) {
         driveBuckets.set(driveKey, [])
@@ -1341,7 +1336,13 @@ export function register(ctx) {
       let bestCard = list[0]
       let bestScore = -Infinity
       list.forEach((cand, idxInDrive) => {
-        const s = scoreDriveRepresentative(cand, idxInDrive, activeKw, consensusTitleKey)
+        const s = scoreDriveRepresentative(
+          cand,
+          idxInDrive,
+          activeKw,
+          consensusTitleKey,
+          hasKeywordMatchedGroup
+        )
         if (s > bestScore) {
           bestScore = s
           bestCard = cand
@@ -1367,13 +1368,11 @@ export function register(ctx) {
 
   function groupPreviewItems(rawItems) {
     if (!Array.isArray(rawItems) || rawItems.length === 0) return []
-    const liveItems = rawItems.filter((item) => verifiedStates[shareKeyOf(item)] !== "dead")
-    if (liveItems.length === 0) return []
 
     // Bridge raw title keys to TMDB-resolved canonical title keys so sibling drives
     // stay in the same title group even if only one drive's share was scraped.
     const rawToCanonicalKey = new Map()
-    const itemMetaList = liveItems.map((item) => {
+    const itemMetaList = rawItems.map((item) => {
       const sKey = shareKeyOf(item)
       const resolved = resolvedPosters[sKey]
       const rawKey = rawTitleKeyOf(item)
@@ -1402,21 +1401,18 @@ export function register(ctx) {
       driveBucket.push(item)
     }
 
-    const normKw = normalizeTitleText(lastPreviewKeyword)
+    const normKw = normalizeTitleText(lastPreviewKeyword.value)
     const activeKw =
-      normKw && [...titleGroups.keys()].some((k) => k.includes(normKw) || normKw.includes(k))
+      normKw && [...titleGroups.keys()].some((k) => titleKeywordMatchScore(k, normKw) > 0)
         ? normKw
         : ""
+    const hasKeywordMatchedGroup = Boolean(activeKw)
 
     let consensusTitleKey = ""
     let bestConsensusScore = -Infinity
     for (const group of titleGroups.values()) {
-      const kwScore =
-        activeKw && group.tKey === activeKw
-          ? 600
-          : activeKw && group.tKey.startsWith(activeKw)
-            ? 250
-            : 0
+      const kwScore = titleKeywordMatchScore(group.tKey, activeKw)
+      if (hasKeywordMatchedGroup && kwScore === 0) continue
       const cScore = kwScore + group.byDrive.size * 40 - group.orderIdx * 10
       if (cScore > bestConsensusScore) {
         bestConsensusScore = cScore
@@ -1540,7 +1536,7 @@ export function register(ctx) {
       }
     }
 
-    return pickOneRepresentativePerDrive(aggregated, activeKw, consensusTitleKey)
+    return pickOneRepresentativePerDrive(aggregated, activeKw, consensusTitleKey, hasKeywordMatchedGroup)
   }
 
   const CloudPosterItem = defineComponent({
@@ -1575,7 +1571,7 @@ export function register(ctx) {
         return h(UI.PosterCard, {
           title,
           subtitle: subtitleParts.join(" · "),
-          poster: resolved?.poster || item.poster || "",
+          poster: toProxiedPosterUrl(resolved?.poster || item.poster || ""),
           badge: driveShortLabel(item.driveType),
           meta: qualityMeta,
           loading: isLoading,
@@ -1610,7 +1606,7 @@ export function register(ctx) {
         if (item.sourceChannel) metaParts.push(String(item.sourceChannel))
 
         const progressPercent = isLoading ? Math.max(5, Math.min(99, Number(state?.progress || 15))) : 0
-        const actionLabel = isDone ? "立即播放" : "播放"
+        const actionLabel = isDone ? "播放" : "转存"
 
         return h(
           "div",
@@ -1712,6 +1708,9 @@ export function register(ctx) {
           const cursorKey = `${keyword}|${driveType}|${sort}`
           if (query.page <= 1) {
             searchCursorByKey.delete(cursorKey)
+            if (driveType === "all" || !lastPreviewKeyword.value) {
+              lastPreviewKeyword.value = keyword
+            }
           }
 
           const res = await ctx.plugin.invoke("search", {
@@ -1753,13 +1752,12 @@ export function register(ctx) {
           reconcileCardStates(resultItems)
           const effectiveKeyword = String(res?.resolvedKeyword || keyword || "").trim()
           if (query.page <= 1) {
-            if (driveType === "all" || !lastPreviewKeyword) {
-              lastPreviewKeyword = effectiveKeyword
+            if (driveType === "all" || !lastPreviewKeyword.value) {
+              lastPreviewKeyword.value = effectiveKeyword
             }
             if (driveType === "all") {
               queuePosterEnrichment(resultItems, effectiveKeyword)
             }
-            queueHitVerification(resultItems)
           }
 
           if (query.page > 1) {
@@ -1793,17 +1791,13 @@ export function register(ctx) {
       for (const key of [...activePollers.keys()]) {
         stopPoller(key)
       }
-      lastPreviewKeyword = ""
+      lastPreviewKeyword.value = ""
       importedRawEntries = []
       importedIndexByDrive.clear()
       searchCursorByKey.clear()
       posterRequestedKeys.clear()
-      verifyRequestedKeys.clear()
       for (const key of Object.keys(resolvedPosters)) {
         delete resolvedPosters[key]
-      }
-      for (const key of Object.keys(verifiedStates)) {
-        delete verifiedStates[key]
       }
       activeAccountDialog?.close?.()
       activeAccountDialog = null

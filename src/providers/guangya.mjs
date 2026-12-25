@@ -399,7 +399,7 @@ export async function transferGuangyaShare(account, { shareId, password = "", ro
   }
   const fileIds = rawList.map((it) => gyStr(it.fileId) || gyStr(it.id) || gyStr(it.fid)).filter(Boolean)
   if (fileIds.length === 0) {
-    throw new Error("光鸭分享内没有可转存的文件")
+    throw new Error("该分享已失效，文件已被分享者删除")
   }
 
   // 3. Ensure /懒猫影视转存/<title>_<share6> isolated subfolder

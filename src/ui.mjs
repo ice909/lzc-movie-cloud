@@ -67,6 +67,35 @@ function rawTitleKeyOf(item) {
   return normalizeTitleText(item?.displayTitle || item?.cleanTitle || item?.title || "") || key
 }
 
+const CN_NUM_MAP = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+
+function parseCnSeasonNumber(raw) {
+  const s = String(raw || "").trim()
+  if (!s) return 0
+  if (/^\d+$/.test(s)) return Number(s)
+  if (s === "十") return 10
+  if (s.length === 2 && s.startsWith("十") && CN_NUM_MAP[s[1]]) return 10 + CN_NUM_MAP[s[1]]
+  return CN_NUM_MAP[s] || 0
+}
+
+function extractExplicitSeasonNumber(raw) {
+  const text = String(raw || "")
+  if (!text) return 0
+  if (/第\s*[0-9一二三四五六七八九十]+\s*[-~至]\s*[0-9一二三四五六七八九十]+\s*季/.test(text)) return 0
+  if (/\bS0?\d{1,2}\s*[-~]\s*S?0?\d{1,2}\b/i.test(text)) return 0
+  const mCn = /第\s*([0-9一二三四五六七八九十]{1,2})\s*季/.exec(text)
+  if (mCn) return parseCnSeasonNumber(mCn[1])
+  const mEn = /\b(?:Season\s*0*(\d{1,2})|S0*(\d{1,2})(?!\s*E\d))\b/i.exec(text)
+  if (mEn) return Number(mEn[1] || mEn[2] || 0)
+  return 0
+}
+
+function stripSeasonLabelForMatch(raw) {
+  return String(raw || "")
+    .replace(/第\s*[0-9一二三四五六七八九十]{1,2}\s*季/g, " ")
+    .replace(/\b(?:Season\s*\d{1,2}|S0?\d{1,2}(?!\s*E\d))\b/gi, " ")
+}
+
 function jobProgressValue(job) {
   const raw = Number(job?.progress)
   if (Number.isFinite(raw) && raw > 0) {
@@ -132,8 +161,12 @@ export function register(ctx) {
   })
   // shareKey -> { status: "loading" | "done", text: string, runId?: string, mediaId?: number }
   const cardStates = reactive({})
-  // shareKey -> { poster: string, displayTitle: string, year: number }
+  // shareKey -> { poster: string, displayTitle: string, year: number, tmdbId?: number }
   const resolvedPosters = reactive({})
+  // Non-proxied pre-indexed imported catalog per drive + lightweight version ref for O(1) computed lookup
+  let importedRawEntries = []
+  const importedIndexByDrive = new Map()
+  const importedRev = ref(0)
   const posterRequestedKeys = new Set()
   // shareKey -> "alive" | "dead"
   const verifiedStates = reactive({})
@@ -238,11 +271,12 @@ export function register(ctx) {
           const posters = res?.posters
           if (!posters || typeof posters !== "object") return
           for (const [key, meta] of Object.entries(posters)) {
-            if (meta && (meta.poster || meta.displayTitle || meta.year)) {
+            if (meta && (meta.poster || meta.displayTitle || meta.year || meta.tmdbId)) {
               resolvedPosters[key] = {
                 poster: String(meta.poster || ""),
                 displayTitle: String(meta.displayTitle || ""),
                 year: Number(meta.year || 0) || 0,
+                tmdbId: Number(meta.tmdbId || 0) || 0,
               }
             }
           }
@@ -394,33 +428,73 @@ export function register(ctx) {
     }
   }
 
+  function reconcileCardStates(items) {
+    if (!Array.isArray(items)) return
+    for (const item of items) {
+      const key = shareKeyOf(item)
+      const st = key ? cardStates[key] : null
+      if (!st || st.status !== "done") continue
+      const freshMediaId = Number(item?.mediaId || item?.transferred?.mediaId || 0)
+      if (freshMediaId <= 0) {
+        delete cardStates[key]
+      } else if (st.mediaId !== freshMediaId) {
+        cardStates[key] = { ...st, mediaId: freshMediaId }
+      }
+    }
+  }
+
   async function openOrPlayImportedMedia(mediaId, fallbackTitle = "") {
     const id = Number(mediaId || 0)
-    if (id <= 0) {
-      ctx.ui.toast.info("该资源已入库，可在影视媒体库中查看")
-      return
-    }
-    try {
-      if (typeof ctx.media?.getMedia === "function" && typeof ctx.player?.playMedia === "function") {
-        const media = await ctx.media.getMedia(id)
-        if (media && (media.itemType === "Movie" || media.itemType === "Video")) {
-          await ctx.player.playMedia(media)
-          return
+    if (id <= 0) return false
+    if (typeof ctx.media?.getMedia === "function") {
+      let media = null
+      try {
+        media = await ctx.media.getMedia(id)
+      } catch (err) {
+        const status = Number(err?.status || err?.response?.status || err?.statusCode || 0)
+        const msg = String(err?.message || err || "")
+        if (status === 404 || /404|not\s*found|不存在|已删除/i.test(msg)) {
+          return false
         }
+        if (typeof ctx.navigation?.openMediaDetail === "function") {
+          await ctx.navigation.openMediaDetail(id)
+          return true
+        }
+        return false
       }
-    } catch {
-      // Fallback to opening media detail when playback metadata fetch fails.
+      if (!media || !media.id) {
+        return false
+      }
+      if ((media.itemType === "Movie" || media.itemType === "Video") && typeof ctx.player?.playMedia === "function") {
+        await ctx.player.playMedia(media)
+        return true
+      }
+      if (typeof ctx.navigation?.openMediaDetail === "function") {
+        await ctx.navigation.openMediaDetail(id, media.itemType)
+        return true
+      }
+      ctx.ui.toast.info(`「${shortToastTitle(fallbackTitle)}」已入库`)
+      return true
     }
     if (typeof ctx.navigation?.openMediaDetail === "function") {
       await ctx.navigation.openMediaDetail(id)
-      return
+      return true
     }
-    ctx.ui.toast.info(`「${fallbackTitle || "资源"}」已入库`)
+    ctx.ui.toast.info(`「${shortToastTitle(fallbackTitle)}」已入库`)
+    return true
+  }
+
+  function shortToastTitle(rawTitle, maxChars = 8) {
+    const chars = [...String(rawTitle || "影片").trim()]
+    if (chars.length === 0) return "影片"
+    return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : chars.join("")
   }
 
   function pollTransferJob(key, runId, fallbackTitle, opts = {}) {
     stopPoller(key)
     const { autoPlay = false, fallbacks = [], groupKey = "" } = opts
+    const MAX_FRONTEND_INDEX_POLLS = 8
+    let indexWaitCount = 0
     const setGroupState = (nextState) => {
       if (nextState) {
         cardStates[key] = nextState
@@ -442,22 +516,53 @@ export function register(ctx) {
         }
         if (job.status === "done") {
           const mediaId = Number(job.result?.mediaId || 0)
-          const doneTitle = job.result?.title || fallbackTitle || "资源"
-          setGroupState({
-            status: "done",
-            text: "立即播放",
-            progress: 100,
-            mediaId,
-          })
-          activePollers.delete(key)
-          if (autoPlay && !disposed && mediaId > 0) {
-            ctx.ui.toast.success(`「${doneTitle}」已就绪，即将打开播放`)
-            void openOrPlayImportedMedia(mediaId, doneTitle)
-          } else if (mediaId > 0) {
-            ctx.ui.toast.success(`「${doneTitle}」已就绪，可立即播放`)
-          } else {
-            ctx.ui.toast.info(`「${doneTitle}」片源已准备完成，正在完成媒体索引，请稍后再试`)
+          const doneTitle = job.result?.title || fallbackTitle || "影片"
+          if (mediaId > 0) {
+            activePollers.delete(key)
+            setGroupState({
+              status: "done",
+              text: "立即播放",
+              progress: 100,
+              mediaId,
+            })
+            const doneProvider = String(job.result?.provider || job.input?.provider || "")
+            if (doneProvider) {
+              appendImportedMediaEntry({
+                id: String(job.result?.id || runId),
+                provider: doneProvider,
+                mediaId,
+                mediaItemType: String(job.result?.mediaItemType || ""),
+                mediaType: String(job.result?.mediaType || "movie"),
+                tmdbId: Number(job.result?.hostTmdbId || job.result?.tmdbId || 0) || 0,
+                year: Number(job.result?.hostYear || job.result?.year || 0) || 0,
+                titles: [String(job.result?.hostTitle || ""), String(doneTitle)].filter(Boolean),
+                seasons: [],
+                poster: String(job.result?.poster || ""),
+              })
+            }
+            const briefTitle = shortToastTitle(doneTitle)
+            if (autoPlay && !disposed) {
+              ctx.ui.toast.success(`「${briefTitle}」已就绪，即将播放`)
+              void openOrPlayImportedMedia(mediaId, doneTitle)
+            } else {
+              ctx.ui.toast.success(`「${briefTitle}」已就绪，可立即播放`)
+            }
+            return
           }
+          if (!disposed && indexWaitCount < MAX_FRONTEND_INDEX_POLLS) {
+            indexWaitCount += 1
+            setGroupState({
+              status: "loading",
+              text: "正在索引…",
+              progress: 96,
+              runId,
+            })
+            activePollers.set(key, setTimeout(tick, 1200))
+            return
+          }
+          activePollers.delete(key)
+          setGroupState(null)
+          ctx.ui.toast.info("影片已入库，索引完成后即可播放")
           return
         }
         if (job.status === "failed" || job.status === "cancelled") {
@@ -466,7 +571,7 @@ export function register(ctx) {
           const errMsg = String(job.error || "入库失败")
           if (job.status === "failed" && Array.isArray(fallbacks) && fallbacks.length > 0 && isDeadLinkErrorMessage(errMsg)) {
             const [nextItem, ...restFallbacks] = fallbacks
-            ctx.ui.toast.info(`当前片源不可用，自动切换至${driveShortLabel(nextItem.driveType)}备用源...`)
+            ctx.ui.toast.info(`片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`)
             void startItemImport(nextItem, { fallbacks: restFallbacks, groupKey: groupKey || key })
             return
           }
@@ -507,8 +612,15 @@ export function register(ctx) {
       existingState?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0
     )
     if (doneMediaId > 0 && (existingState?.status === "done" || item?.transferred)) {
-      await openOrPlayImportedMedia(doneMediaId, displayTitle)
-      return
+      const opened = await openOrPlayImportedMedia(doneMediaId, displayTitle)
+      if (opened) return
+      delete cardStates[key]
+      if (groupKey !== key) delete cardStates[groupKey]
+      removeImportedMediaById(doneMediaId)
+      item.mediaId = 0
+      if (item.transferred && typeof item.transferred === "object") {
+        item.transferred.mediaId = 0
+      }
     }
 
     if (driveType && !accountsState[driveType]?.loggedIn) {
@@ -579,7 +691,7 @@ export function register(ctx) {
       }
       if (fallbacks.length > 0 && isDeadLinkErrorMessage(msg)) {
         const [nextItem, ...restFallbacks] = fallbacks
-        ctx.ui.toast.info(`当前片源不可用，自动切换至${driveShortLabel(nextItem.driveType)}备用源...`)
+        ctx.ui.toast.info(`片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`)
         void startItemImport(nextItem, { fallbacks: restFallbacks, groupKey })
         return
       }
@@ -951,9 +1063,148 @@ export function register(ctx) {
     const key = shareKeyOf(item)
     const state = cardStates[key]
     const done = hasReadyMediaId(item, state)
+    const indexing = !done && Boolean(item?.transferred)
     const loggedIn = Boolean(accountsState[item?.driveType]?.loggedIn)
     const q = Number(item?.qualityScore || 0)
-    return (done ? 10000 : 0) + (loggedIn ? 1000 : 0) + q
+    return (done ? 10000 : indexing ? 5000 : 0) + (loggedIn ? 1000 : 0) + q
+  }
+
+  function pushToBucketMap(map, key, val) {
+    if (!key) return
+    let arr = map.get(key)
+    if (!arr) {
+      arr = []
+      map.set(key, arr)
+    }
+    if (!arr.includes(val)) arr.push(val)
+  }
+
+  function indexImportedEntry(entry) {
+    const provider = String(entry?.provider || "").trim()
+    const mediaId = Number(entry?.mediaId || 0)
+    if (!provider || mediaId <= 0) return false
+    let bucket = importedIndexByDrive.get(provider)
+    if (!bucket) {
+      bucket = { byMediaId: new Set(), byTmdbId: new Map(), byExactKey: new Map(), byTvKey: new Map() }
+      importedIndexByDrive.set(provider, bucket)
+    }
+    if (bucket.byMediaId.has(mediaId)) return false
+    bucket.byMediaId.add(mediaId)
+
+    const tmdbId = Number(entry.tmdbId || 0)
+    if (tmdbId > 0) pushToBucketMap(bucket.byTmdbId, tmdbId, entry)
+
+    const isTv = entry.mediaType === "tv" || entry.mediaItemType === "Series"
+    for (const rawTitle of entry.titles || []) {
+      const exactKey = normalizeTitleText(rawTitle)
+      if (exactKey) pushToBucketMap(bucket.byExactKey, exactKey, entry)
+      if (isTv) {
+        const tvKey = normalizeTitleText(stripSeasonLabelForMatch(rawTitle))
+        if (tvKey) pushToBucketMap(bucket.byTvKey, tvKey, entry)
+      }
+    }
+    return true
+  }
+
+  function rebuildImportedIndex(entries) {
+    importedRawEntries = []
+    importedIndexByDrive.clear()
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (indexImportedEntry(entry)) {
+          importedRawEntries.push(entry)
+        }
+      }
+    }
+    importedRev.value += 1
+  }
+
+  function syncImportedMedia(list) {
+    rebuildImportedIndex(list)
+  }
+
+  function appendImportedMediaEntry(entry) {
+    if (indexImportedEntry(entry)) {
+      importedRawEntries.push(entry)
+      importedRev.value += 1
+    }
+  }
+
+  function removeImportedMediaById(mediaId) {
+    const target = Number(mediaId || 0)
+    if (target <= 0 || importedRawEntries.length === 0) return
+    const filtered = importedRawEntries.filter((e) => Number(e?.mediaId || 0) !== target)
+    if (filtered.length !== importedRawEntries.length) {
+      rebuildImportedIndex(filtered)
+    }
+  }
+
+  function findImportedDriveMatch(driveKey, bucketItems, displayTitle, cardYear, cardTmdbId) {
+    // Subscribe to catalog revision without deep Proxy traversal
+    void importedRev.value
+    if (!driveKey || importedIndexByDrive.size === 0) return null
+    const bucket = importedIndexByDrive.get(driveKey)
+    if (!bucket) return null
+
+    const wantsCollection = /(?:合集|部曲)/.test(String(lastPreviewKeyword || ""))
+    const kwSeason = extractExplicitSeasonNumber(lastPreviewKeyword)
+    const cardSeason =
+      kwSeason ||
+      extractExplicitSeasonNumber(displayTitle) ||
+      extractExplicitSeasonNumber(bucketItems?.[0]?.title || "")
+
+    const isSeasonCompatible = (imp) => {
+      const isTv = imp.mediaType === "tv" || imp.mediaItemType === "Series"
+      if (isTv && cardSeason > 0 && Array.isArray(imp.seasons) && imp.seasons.length > 0) {
+        return imp.seasons.includes(cardSeason)
+      }
+      return true
+    }
+
+    const wantTmdbId = Number(cardTmdbId || 0)
+    if (wantTmdbId > 0) {
+      const tmdbCandidates = bucket.byTmdbId.get(wantTmdbId)
+      if (tmdbCandidates) {
+        const byTmdb = tmdbCandidates.find(isSeasonCompatible)
+        if (byTmdb) return byTmdb
+      }
+    }
+    if (wantsCollection) return null
+
+    const wantYear = Number(cardYear || 0)
+    const isCandidateCompatible = (imp) => {
+      if (!isSeasonCompatible(imp)) return false
+      if (wantTmdbId > 0 && Number(imp.tmdbId || 0) > 0 && Number(imp.tmdbId) !== wantTmdbId) {
+        return false
+      }
+      const isTv = imp.mediaType === "tv" || imp.mediaItemType === "Series"
+      if (!isTv && wantYear > 0 && Number(imp.year || 0) > 0 && Math.abs(wantYear - Number(imp.year)) > 1) {
+        return false
+      }
+      return true
+    }
+
+    for (const candTitle of [displayTitle, bucketItems?.[0]?.displayTitle, bucketItems?.[0]?.title]) {
+      const t = String(candTitle || "").trim()
+      if (!t) continue
+      const exactKey = normalizeTitleText(t)
+      if (exactKey) {
+        const hits = bucket.byExactKey.get(exactKey)
+        if (hits) {
+          const matched = hits.find(isCandidateCompatible)
+          if (matched) return matched
+        }
+      }
+      const tvKey = normalizeTitleText(stripSeasonLabelForMatch(t))
+      if (tvKey) {
+        const tvHits = bucket.byTvKey.get(tvKey)
+        if (tvHits) {
+          const matched = tvHits.find(isCandidateCompatible)
+          if (matched) return matched
+        }
+      }
+    }
+    return null
   }
 
   function cardHasPoster(card) {
@@ -1092,11 +1343,13 @@ export function register(ctx) {
       let sharedPoster = ""
       let sharedYear = 0
       let sharedDisplayTitle = ""
+      let sharedTmdbId = 0
       for (const cand of allSorted) {
         const cKey = shareKeyOf(cand)
         const cResolved = resolvedPosters[cKey]
         const p = cand.poster || cResolved?.poster || ""
         const y = cand.year || cResolved?.year || 0
+        const tid = Number(cand.tmdbId || cResolved?.tmdbId || 0) || 0
         if (!sharedPoster && p) {
           sharedPoster = p
           sharedDisplayTitle = String(cResolved?.displayTitle || cand.displayTitle || "")
@@ -1107,7 +1360,10 @@ export function register(ctx) {
         if (!sharedYear && y) {
           sharedYear = y
         }
-        if (sharedPoster && sharedYear && sharedDisplayTitle) break
+        if (!sharedTmdbId && tid) {
+          sharedTmdbId = tid
+        }
+        if (sharedPoster && sharedYear && sharedDisplayTitle && sharedTmdbId) break
       }
 
       for (const [driveKey, driveBucket] of group.byDrive.entries()) {
@@ -1124,6 +1380,7 @@ export function register(ctx) {
           ? String(primaryResolved?.displayTitle || primary.displayTitle || "")
           : ""
         let cardYear = primary.year || primaryResolved?.year || 0
+        let cardTmdbId = Number(primary.tmdbId || primaryResolved?.tmdbId || 0) || 0
         if (!cardPoster) {
           for (const cand of sorted) {
             const cResolved = resolvedPosters[shareKeyOf(cand)]
@@ -1144,9 +1401,19 @@ export function register(ctx) {
             }
           }
         }
+        if (!cardTmdbId) {
+          for (const cand of sorted) {
+            const tid = Number(cand.tmdbId || resolvedPosters[shareKeyOf(cand)]?.tmdbId || 0) || 0
+            if (tid) {
+              cardTmdbId = tid
+              break
+            }
+          }
+        }
 
         const finalPoster = cardPoster || sharedPoster || primary.poster
         const finalYear = cardYear || sharedYear || primary.year
+        const finalTmdbId = cardTmdbId || sharedTmdbId
         const finalDisplayTitle =
           primaryResolved?.displayTitle ||
           cardPosterTitle ||
@@ -1154,13 +1421,30 @@ export function register(ctx) {
           primary.displayTitle ||
           primary.title
 
+        const alreadyReady = hasReadyMediaId(primary, cardStates[primaryKey])
+        const matchedImport = alreadyReady
+          ? null
+          : findImportedDriveMatch(driveKey, sorted, finalDisplayTitle, finalYear, finalTmdbId)
+
         aggregated.push({
           ...primary,
           __titleKey: group.tKey,
           key: `drive:${driveKey}`,
           displayTitle: finalDisplayTitle,
-          poster: finalPoster,
+          poster: finalPoster || matchedImport?.poster || "",
           year: finalYear,
+          ...(finalTmdbId ? { tmdbId: finalTmdbId } : {}),
+          ...(matchedImport
+            ? {
+                transferred: {
+                  id: matchedImport.id || "",
+                  title: matchedImport.titles?.[0] || finalDisplayTitle,
+                  mediaId: matchedImport.mediaId,
+                },
+                mediaId: matchedImport.mediaId,
+                mediaItemType: matchedImport.mediaItemType || primary.mediaItemType || "",
+              }
+            : {}),
           sourceCount: sorted.length,
           fallbacks,
         })
@@ -1351,6 +1635,11 @@ export function register(ctx) {
 
           syncAccounts(res?.accounts)
           syncActiveJobs(res?.activeJobs)
+          if (query.page <= 1) {
+            syncImportedMedia(Array.isArray(res?.importedMedia) ? res.importedMedia : [])
+          } else if (Array.isArray(res?.importedMedia)) {
+            syncImportedMedia(res.importedMedia)
+          }
 
           if (res?.nextCursor) {
             searchCursorByKey.set(cursorKey, res.nextCursor)
@@ -1369,6 +1658,7 @@ export function register(ctx) {
                   : 0
 
           const resultItems = Array.isArray(res?.items) ? res.items : []
+          reconcileCardStates(resultItems)
           const effectiveKeyword = String(res?.resolvedKeyword || keyword || "").trim()
           if (query.page <= 1) {
             lastPreviewKeyword = effectiveKeyword
@@ -1410,6 +1700,8 @@ export function register(ctx) {
         stopPoller(key)
       }
       lastPreviewKeyword = ""
+      importedRawEntries = []
+      importedIndexByDrive.clear()
       searchCursorByKey.clear()
       posterRequestedKeys.clear()
       verifyRequestedKeys.clear()

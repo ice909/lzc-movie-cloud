@@ -1049,3 +1049,543 @@ test("Quark & Guangya QR login end-to-end flows handle request_id, empty nicknam
   assert.equal(gyPoll2.status, "confirmed")
   assert.equal(gyPoll2.account.nickname, "光鸭测试员")
 })
+
+test("deleting cloud media library purges stale cardStates and clicking poster rebuilds library from local .strm without dead 404 detail navigation", async () => {
+  const backendBundle = fs.readFileSync(path.join(ROOT, "dist/backend.js"), "utf8")
+  const uiBundle = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
+
+  const kvUser = new Map()
+  const fsTree = new Map()
+  const jobs = new Map()
+  const mediaDb = new Map() // id -> { id, itemType, path, title }
+  let libraryExists = true
+  let nextMediaId = 100
+  let remoteTransferCalls = 0
+  let ensureAndScanCalls = 0
+
+  kvUser.set("account:v2:quark", { cookie: "qk=valid", nickname: "测试夸克", loggedIn: true })
+  const strmRel = "云盘影视/昨日青空 (2018) {tmdb-530254}/昨日青空 (2018).strm"
+  fsTree.set(strmRel, "/s/plugins/cloud/stream/昨日青空.mp4?provider=quark&fid=f_qk_1\n")
+  kvUser.set("transferred:item:init1", {
+    id: "init1",
+    mode: "share",
+    provider: "quark",
+    providerLabel: "夸克网盘",
+    shareId: "qkshare1",
+    title: "昨日青空",
+    year: 2018,
+    tmdbId: 530254,
+    mediaType: "movie",
+    libraryId: 1,
+    fileCount: 1,
+    files: [{ fid: "f_qk_1", filename: "昨日青空.mp4", strmPath: strmRel }],
+    createdAt: Date.now(),
+  })
+  mediaDb.set(101, { id: 101, itemType: "Movie", path: "/" + strmRel, title: "昨日青空" })
+
+  let backendPlugin = null
+  const backendSandbox = {
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    TypeError,
+    Promise,
+    BigInt,
+    Uint8Array,
+    encodeURIComponent,
+    decodeURIComponent,
+    host: {
+      context: { userId: "u1", settingsRevision: 1, isCancelled: () => false },
+      sleep() {
+        if (libraryExists && mediaDb.size === 0 && fsTree.has(strmRel)) {
+          nextMediaId += 100
+          mediaDb.set(nextMediaId, { id: nextMediaId, itemType: "Movie", path: "/" + strmRel, title: "昨日青空" })
+        }
+      },
+      settings: {
+        all: () => ({ enableMelost: false, enableTelegram: false, transferRootDir: "懒猫影视转存", cloudLibraryName: "云盘影视", strmBaseDir: "云盘影视" }),
+      },
+      kv: {
+        get: (k) => (kvUser.has(k) ? { found: true, value: kvUser.get(k) } : { found: false }),
+        set: (k, v) => kvUser.set(k, JSON.parse(JSON.stringify(v))),
+        delete: (k) => kvUser.delete(k),
+        list: ({ prefix = "" } = {}) => ({
+          items: [...kvUser.entries()].filter(([k]) => k.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+          nextCursor: null,
+        }),
+      },
+      cache: { get: () => ({ found: false }), put() {} },
+      crypto: { randomHex: (n = 12) => "ef".repeat(n) },
+      log: { info() {}, warn() {}, error() {} },
+      fetch: async () => {
+        remoteTransferCalls += 1
+        throw new Error("should not call remote fetch when local .strm already exists")
+      },
+      userHome: {
+        mkdir() {},
+        write: (p, c) => fsTree.set(p.replace(/^\/+/, ""), c),
+        read: (p) => fsTree.get(p.replace(/^\/+/, "")),
+        delete: (p) => fsTree.delete(p.replace(/^\/+/, "")),
+        stat: (p) => (fsTree.has(p.replace(/^\/+/, "")) ? { size: 64, isDir: false } : null),
+        list(dir = "") {
+          const prefix = dir.replace(/^\/+|\/+$/g, "")
+          const children = new Map()
+          for (const filePath of fsTree.keys()) {
+            if (prefix && !filePath.startsWith(prefix + "/")) continue
+            const rest = prefix ? filePath.slice(prefix.length + 1) : filePath
+            if (!rest) continue
+            const parts = rest.split("/")
+            const name = parts[0]
+            const childPath = prefix ? `${prefix}/${name}` : name
+            const isDir = parts.length > 1
+            if (!children.has(name) || isDir) {
+              children.set(name, { name, path: childPath, isDir, size: isDir ? 0 : 64, modifiedAt: Date.now() })
+            }
+          }
+          return [...children.values()]
+        },
+      },
+      serve: { signUrl: () => "/s/plugins/cloud/stream/test.mp4?provider=quark&fid=f_qk_1" },
+      jobs: {
+        start({ jobId, input, dedupeKey }) {
+          const id = `job-${jobs.size + 1}`
+          const job = { id, jobId, status: "running", progress: 0, input, dedupeKey }
+          jobs.set(id, job)
+          Promise.resolve()
+            .then(() => backendPlugin.jobs[jobId].run({ jobRunId: id, input }))
+            .then((result) => {
+              job.status = "done"
+              job.progress = 100
+              job.result = result
+            })
+            .catch((err) => {
+              job.status = "failed"
+              job.error = String(err?.message || err)
+            })
+          return { job, existing: false }
+        },
+        list: () => [...jobs.values()],
+        reportProgress(id, params) {
+          const j = jobs.get(id)
+          if (j && params) Object.assign(j, params)
+          return j
+        },
+      },
+      ext: {
+        media: {
+          list({ paths = [] } = {}) {
+            if (!libraryExists) return { items: [] }
+            const normPaths = new Set(paths.map((p) => "/" + String(p).replace(/^\/+/, "")))
+            const items = [...mediaDb.values()].filter((m) => normPaths.has(m.path))
+            return { items }
+          },
+          resolveMetadata: () => [],
+        },
+        library: {
+          ensureAndScan() {
+            ensureAndScanCalls += 1
+            libraryExists = true
+            return { id: 2, name: "云盘影视", path: "/云盘影视" }
+          },
+        },
+      },
+    },
+  }
+  const wrappedBackend = `(function() {\n  const module = { exports: {} };\n  const exports = module.exports;\n${backendBundle}\n  const ex = module.exports || {};\n  globalThis.__pluginExports = (ex.default && typeof ex.default === 'object') ? ex.default : ex;\n})();`
+  vm.createContext(backendSandbox)
+  new vm.Script(wrappedBackend, { filename: "dist/backend.js" }).runInContext(backendSandbox)
+  backendPlugin = backendSandbox.__pluginExports
+
+  const uiNoImport = uiBundle
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']vue["'];?\s*/m, "")
+    .replace(/\bexport\s*\{[^}]*\};?\s*$/m, "")
+    .replace(/^export\s+default\s+register;?\s*$/m, "")
+    .replace(/^export\s+function\s+register\b/m, "function register")
+  const timers = []
+  const uiSandbox = {
+    DOMException: globalThis.DOMException,
+    Set,
+    Map,
+    clearTimeout: () => {},
+    setTimeout: (fn) => {
+      timers.push(fn)
+      return timers.length
+    },
+    clearInterval: () => {},
+    setInterval: () => 0,
+    Teleport: "Teleport",
+    computed: (fn) => ({ get value() { return fn() } }),
+    defineComponent: (def) => def,
+    h: (type, props, children) => ({ type, props, children }),
+    nextTick: async (cb) => { if (typeof cb === "function") cb() },
+    onBeforeUnmount: () => {},
+    onMounted: () => {},
+    reactive: (obj) => obj,
+    ref: (v) => ({ value: v }),
+    watch: (_src, cb, opts) => { if (opts?.immediate) cb() },
+  }
+  vm.createContext(uiSandbox)
+  const regFn = new vm.Script(`${uiNoImport}\nregister;`, { filename: "dist/ui.mjs" }).runInContext(uiSandbox)
+
+  const playedMediaIds = []
+  const openedDetailIds = []
+  const uiReg = regFn({
+    ui: {
+      components: {
+        PosterCard: { name: "PosterCard" },
+        Button: { name: "Button" },
+        Tabs: { name: "Tabs" },
+        Textarea: { name: "Textarea" },
+        Loading: { name: "Loading" },
+        Tag: { name: "Tag" },
+      },
+      openDialog: () => ({ close() {} }),
+      toast: { info() {}, success() {}, error() {}, warning() {} },
+    },
+    plugin: {
+      invoke: async (actionName, payload) => backendPlugin.actions[actionName](payload),
+    },
+    media: {
+      getMedia: async (id) => {
+        if (!libraryExists || !mediaDb.has(Number(id))) {
+          const err = new Error("HTTP 404 Not Found")
+          err.status = 404
+          throw err
+        }
+        return mediaDb.get(Number(id))
+      },
+    },
+    player: {
+      playMedia: async (media) => {
+        playedMediaIds.push(media.id)
+      },
+    },
+    navigation: {
+      openMediaDetail: async (id) => {
+        openedDetailIds.push(id)
+      },
+      openPluginSettings: async () => {},
+    },
+  })
+
+  const searchSec = uiReg.searchSections[0]
+  const PosterComp = searchSec.previewItemComponent
+  const shareUrl = ["https", "://", "pan.", "quark", ".cn/s/qkshare1"].join("")
+
+  // 1. While library exists, searching direct link marks mediaId = 101 and clicking plays 101
+  const res1 = await searchSec.search({ keyword: shareUrl, page: 1, filters: { driveType: "all" } })
+  const card1 = searchSec.previewTransform(res1.items)[0]
+  assert.equal(card1.transferred.mediaId, 101)
+  const vnode1 = PosterComp.setup({ item: card1 })()
+  await vnode1.props.onClick()
+  assert.deepEqual(playedMediaIds, [101])
+  assert.deepEqual(openedDetailIds, [])
+
+  // 2. User deletes "云盘影视" library in host -> mediaId 101 is hard-deleted in DB, .strm stays on disk
+  libraryExists = false
+  mediaDb.clear()
+
+  // Even clicking the old card directly (with stale mediaId 101) must NOT push dead /media/101;
+  // it must rebuild the library from local .strm without remote fetch and auto-play new mediaId 200!
+  await vnode1.props.onClick()
+  assert.deepEqual(openedDetailIds, [])
+  await new Promise((r) => setImmediate(r))
+  while (timers.length > 0) {
+    const fn = timers.shift()
+    await fn()
+  }
+  await new Promise((r) => setImmediate(r))
+  assert.equal(remoteTransferCalls, 0)
+  assert.equal(ensureAndScanCalls, 1)
+  assert.deepEqual(playedMediaIds, [101, 200])
+
+  // 3. Delete library again and re-search -> cardStates is reconciled so card no longer claims "已就绪"
+  libraryExists = false
+  mediaDb.clear()
+  const res2 = await searchSec.search({ keyword: shareUrl, page: 1, filters: { driveType: "all" } })
+  const card2 = searchSec.previewTransform(res2.items)[0]
+  const vnode2 = PosterComp.setup({ item: card2 })()
+  assert.equal(vnode2.props.subtitle.includes("已就绪"), false)
+
+  // 4. Multi-batch hydration (> 95 items) + page > 1 omits importedMedia payload
+  libraryExists = true
+  for (let i = 1; i <= 110; i++) {
+    const p = `云盘影视/Movie_${i} (2020)/Movie_${i} (2020).strm`
+    fsTree.set(p, `/s/plugins/cloud/stream/m${i}.mp4?provider=quark&fid=f_${i}\n`)
+    kvUser.set(`transferred:item:bulk_${i}`, {
+      id: `bulk_${i}`,
+      mode: "share",
+      provider: "quark",
+      shareId: `sh_${i}`,
+      title: `Movie_${i}`,
+      year: 2020,
+      mediaType: "movie",
+      fileCount: 1,
+      files: [{ fid: `f_${i}`, filename: `m${i}.mp4`, strmPath: p }],
+      createdAt: 1000 + i,
+    })
+    mediaDb.set(1000 + i, { id: 1000 + i, itemType: "Movie", path: "/" + p, title: `Movie_${i}`, productionYear: 2020 })
+  }
+  const p1Resp = await backendPlugin.actions.search({ keyword: shareUrl, page: 1 })
+  assert.equal(p1Resp.importedMedia.length, 110)
+  const p2Resp = await backendPlugin.actions.search({ keyword: shareUrl, page: 2 })
+  assert.equal(p2Resp.importedMedia, undefined)
+})
+
+test("previewTransform matches (same drive + same movie/season) across different shareIds while keeping sibling drives and new TV seasons importable", async () => {
+  const uiBundle = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
+  const uiNoImport = uiBundle
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']vue["'];?\s*/m, "")
+    .replace(/\bexport\s*\{[^}]*\};?\s*$/m, "")
+    .replace(/^export\s+default\s+register;?\s*$/m, "")
+    .replace(/^export\s+function\s+register\b/m, "function register")
+
+  const uiSandbox = {
+    DOMException: globalThis.DOMException,
+    Set,
+    Map,
+    clearTimeout: () => {},
+    setTimeout: () => 0,
+    clearInterval: () => {},
+    setInterval: () => 0,
+    Teleport: "Teleport",
+    computed: (fn) => ({ get value() { return fn() } }),
+    defineComponent: (def) => def,
+    h: (type, props, children) => ({ type, props, children }),
+    nextTick: async (cb) => { if (typeof cb === "function") cb() },
+    onBeforeUnmount: () => {},
+    onMounted: () => {},
+    reactive: (obj) => obj,
+    ref: (v) => ({ value: v }),
+    watch: (_src, cb, opts) => { if (opts?.immediate) cb() },
+  }
+  vm.createContext(uiSandbox)
+  const regFn = new vm.Script(`${uiNoImport}\nregister;`, { filename: "dist/ui.mjs" }).runInContext(uiSandbox)
+
+  let mockSearchResponse = null
+  const playedIds = []
+  const detailCalls = []
+  const startedTransfers = []
+
+  const mediaById = new Map([
+    [101, { id: 101, itemType: "Movie", title: "昨日青空" }],
+    [301, { id: 301, itemType: "Movie", title: "沙丘" }],
+    [505, { id: 505, itemType: "Series", title: "庆余年" }],
+  ])
+
+  const uiReg = regFn({
+    ui: {
+      components: {
+        PosterCard: { name: "PosterCard" },
+        Button: { name: "Button" },
+        Tabs: { name: "Tabs" },
+        Textarea: { name: "Textarea" },
+        Loading: { name: "Loading" },
+        Tag: { name: "Tag" },
+      },
+      openDialog: () => ({ close() {} }),
+      toast: { info() {}, success() {}, error() {}, warning() {} },
+    },
+    plugin: {
+      invoke: async (actionName, payload) => {
+        if (actionName === "search") return mockSearchResponse
+        if (actionName === "resolvePosters") return { posters: {} }
+        if (actionName === "verifyHits") return { alive: [], dead: [] }
+        if (actionName === "startTransfer") {
+          startedTransfers.push(payload)
+          return { job: { id: "job-x", status: "queued" } }
+        }
+        return {}
+      },
+    },
+    media: {
+      getMedia: async (id) => mediaById.get(Number(id)) || null,
+    },
+    player: {
+      playMedia: async (m) => playedIds.push(m.id),
+    },
+    navigation: {
+      openMediaDetail: async (id, type) => detailCalls.push({ id, type }),
+      openPluginSettings: async () => {},
+    },
+  })
+
+  const searchSec = uiReg.searchSections[0]
+  const PosterComp = searchSec.previewItemComponent
+  const qkNewLink = ["https", "://", "pan.", "quark", ".cn/s/qk_brand_new"].join("")
+  const p115NewLink = ["https", "://", "115cdn", ".com/s/sw_115_new"].join("")
+  const gyNewLink = ["https", "://", "www.", "guangyapan", ".com/s/gy_new"].join("")
+
+  const importedCatalog = [
+    {
+      id: "rec_qk_1",
+      provider: "quark",
+      mediaId: 101,
+      mediaItemType: "Movie",
+      mediaType: "movie",
+      tmdbId: 530254,
+      year: 2018,
+      titles: ["昨日青空"],
+      seasons: [],
+      poster: "/posters/zrqk.jpg",
+    },
+    {
+      id: "rec_qk_2",
+      provider: "quark",
+      mediaId: 301,
+      mediaItemType: "Movie",
+      mediaType: "movie",
+      tmdbId: 438631,
+      year: 2021,
+      titles: ["沙丘"],
+      seasons: [],
+      poster: "/posters/dune1.jpg",
+    },
+    {
+      id: "rec_qk_3",
+      provider: "quark",
+      mediaId: 505,
+      mediaItemType: "Series",
+      mediaType: "tv",
+      tmdbId: 95147,
+      year: 2019,
+      titles: ["庆余年"],
+      seasons: [1],
+      poster: "/posters/qyn.jpg",
+    },
+  ]
+
+  const accounts = [
+    { provider: "quark", loggedIn: true },
+    { provider: "115", loggedIn: true },
+    { provider: "guangya", loggedIn: true },
+  ]
+
+  // 1. Re-searching "昨日青空" returns brand-new shareIds:
+  // Quark card links directly to mediaId 101 (plays without startTransfer); 115 & Guangya stay importable!
+  mockSearchResponse = {
+    importedMedia: importedCatalog,
+    accounts,
+    items: [
+      {
+        shareKey: "115:sw_115_new",
+        shareId: "sw_115_new",
+        link: p115NewLink,
+        title: "昨日青空 (2018) 4K",
+        displayTitle: "昨日青空",
+        year: 2018,
+        driveType: "115",
+      },
+      {
+        shareKey: "quark:qk_brand_new",
+        shareId: "qk_brand_new",
+        link: qkNewLink,
+        title: "【夸克】昨日青空.2018.1080P.国语中字",
+        displayTitle: "昨日青空",
+        year: 2018,
+        driveType: "quark",
+      },
+      {
+        shareKey: "guangya:gy_new",
+        shareId: "gy_new",
+        link: gyNewLink,
+        title: "昨日青空 2018",
+        displayTitle: "昨日青空",
+        year: 2018,
+        driveType: "guangya",
+      },
+    ],
+  }
+
+  const s1 = await searchSec.search({ keyword: "昨日青空", page: 1, filters: { driveType: "all" } })
+  const cards1 = searchSec.previewTransform(s1.items)
+  assert.equal(cards1.length, 3)
+  // Quark card sorts 1st because it matched imported mediaId 101
+  assert.equal(cards1[0].driveType, "quark")
+  assert.equal(cards1[0].mediaId, 101)
+  assert.equal(Boolean(cards1[1].transferred), false)
+  assert.equal(Boolean(cards1[2].transferred), false)
+
+  // Clicking Quark aggregated card plays mediaId 101 directly with ZERO startTransfer
+  await PosterComp.setup({ item: cards1[0] })().props.onClick()
+  assert.deepEqual(playedIds, [101])
+  assert.equal(startedTransfers.length, 0)
+
+  // Clicking 115 aggregated card triggers startTransfer for 115
+  const card115 = cards1.find((c) => c.driveType === "115")
+  await PosterComp.setup({ item: card115 })().props.onClick()
+  assert.equal(startedTransfers.length, 1)
+  assert.equal(startedTransfers[0].link, p115NewLink)
+
+  // 2. Movie sequel safety: searching "沙丘2" does NOT falsely match imported "沙丘" (2021)
+  mockSearchResponse = {
+    importedMedia: importedCatalog,
+    accounts,
+    items: [
+      {
+        shareKey: "quark:qk_dune2",
+        shareId: "qk_dune2",
+        link: qkNewLink,
+        title: "沙丘2 (2024) 4K",
+        displayTitle: "沙丘2",
+        year: 2024,
+        driveType: "quark",
+      },
+    ],
+  }
+  const s2 = await searchSec.search({ keyword: "沙丘2", page: 1, filters: { driveType: "all" } })
+  const cards2 = searchSec.previewTransform(s2.items)
+  assert.equal(Boolean(cards2[0].transferred), false)
+
+  // 3. TV season awareness: "庆余年 第一季" matches imported Season 1 (opens detail 505), while "庆余年 第二季" stays importable
+  mockSearchResponse = {
+    importedMedia: importedCatalog,
+    accounts,
+    items: [
+      {
+        shareKey: "quark:qk_qyn_s1",
+        shareId: "qk_qyn_s1",
+        link: qkNewLink,
+        title: "庆余年 第一季 全46集 4K",
+        displayTitle: "庆余年 第一季",
+        year: 2019,
+        driveType: "quark",
+      },
+    ],
+  }
+  const s3 = await searchSec.search({ keyword: "庆余年 第一季", page: 1, filters: { driveType: "all" } })
+  const cards3 = searchSec.previewTransform(s3.items)
+  assert.equal(cards3[0].mediaId, 505)
+  await PosterComp.setup({ item: cards3[0] })().props.onClick()
+  assert.deepEqual(detailCalls, [{ id: 505, type: "Series" }])
+
+  mockSearchResponse = {
+    importedMedia: importedCatalog,
+    accounts,
+    items: [
+      {
+        shareKey: "quark:qk_qyn_s2",
+        shareId: "qk_qyn_s2",
+        link: qkNewLink,
+        title: "庆余年 第二季 全36集 4K",
+        displayTitle: "庆余年 第二季",
+        year: 2024,
+        driveType: "quark",
+      },
+    ],
+  }
+  const s4 = await searchSec.search({ keyword: "庆余年 第二季", page: 1, filters: { driveType: "all" } })
+  const cards4 = searchSec.previewTransform(s4.items)
+  assert.equal(Boolean(cards4[0].transferred), false)
+})

@@ -360,6 +360,24 @@ function extractTopFolderUnderBase(strmPath, baseDir) {
   return parts.length >= 2 ? parts.slice(0, -1).join("/") : norm
 }
 
+function extractSeasonsFromFiles(files) {
+  const seasons = new Set()
+  for (const f of files || []) {
+    const p = String(f?.strmPath || "")
+    const m1 = /\/Season\s+0*(\d+)\//i.exec(p)
+    if (m1) {
+      const n = Number(m1[1])
+      if (n > 0) seasons.add(n)
+    }
+    const m2 = /\bS0*(\d{1,2})E\d{1,3}\b/i.exec(p)
+    if (m2) {
+      const n = Number(m2[1])
+      if (n > 0) seasons.add(n)
+    }
+  }
+  return [...seasons].sort((a, b) => a - b)
+}
+
 function computeRecordSubfolders(files, baseDir) {
   const safeBase = normalizeRelPath(sanitizeRelDir(baseDir) || "云盘影视")
   const groups = new Map()
@@ -373,7 +391,8 @@ function computeRecordSubfolders(files, baseDir) {
   for (const [folderPath, list] of groups.entries()) {
     const leafName = folderPath === safeBase ? safeBase : folderPath.split("/").pop() || folderPath
     const meta = parseFolderDisplayMeta(leafName)
-    const isTv = list.some(
+    const seasons = extractSeasonsFromFiles(list)
+    const isTv = seasons.length > 0 || list.some(
       (f) => /\/Season\s+\d+\//i.test(String(f.strmPath || "")) || /\bS\d{2}E\d{2}\b/i.test(String(f.strmPath || ""))
     )
     out.push({
@@ -383,6 +402,8 @@ function computeRecordSubfolders(files, baseDir) {
       year: meta.year,
       tmdbId: meta.tmdbId,
       mediaType: isTv ? "tv" : "movie",
+      seasons,
+      sampleStrmPath: normalizeRelPath(list[0]?.strmPath || ""),
       fileCount: list.length,
     })
   }
@@ -396,60 +417,161 @@ function attachItemSubfolders(items, baseDir) {
   }))
 }
 
+const HYDRATE_PATH_BATCH_SIZE = 95
+const MAX_HYDRATE_SAMPLE_PATHS = 475
+
 function hydrateItemsWithHostMedia(items, baseDir = "云盘影视") {
   const withSubfolders = attachItemSubfolders(items, baseDir)
   if (!Array.isArray(withSubfolders) || withSubfolders.length === 0 || typeof host.ext?.media?.list !== "function") {
     return withSubfolders
   }
-  const samplePathToItemIdx = new Map()
+  const queryPathSet = new Set()
   const queryPaths = []
-  for (let i = 0; i < withSubfolders.length; i++) {
-    const firstPath = withSubfolders[i]?.files?.[0]?.strmPath
-    if (firstPath) {
-      const norm = normalizeRelPath(firstPath)
-      samplePathToItemIdx.set(norm, i)
-      samplePathToItemIdx.set(`/${norm}`, i)
-      if (queryPaths.length < 90) queryPaths.push(norm)
+  const addSamplePath = (rawPath) => {
+    const norm = normalizeRelPath(rawPath)
+    if (!norm || queryPathSet.has(norm) || queryPaths.length >= MAX_HYDRATE_SAMPLE_PATHS) return
+    queryPathSet.add(norm)
+    queryPaths.push(norm)
+  }
+  for (const item of withSubfolders) {
+    if (item?.files?.[0]?.strmPath) addSamplePath(item.files[0].strmPath)
+    for (const sub of item?.subfolders || []) {
+      if (sub?.sampleStrmPath) addSamplePath(sub.sampleStrmPath)
     }
   }
   if (queryPaths.length === 0) return withSubfolders
-  let mediaPage
-  try {
-    mediaPage = host.ext.media.list({ paths: queryPaths, limit: 100 })
-  } catch {
-    return withSubfolders
+  const hitByPath = new Map()
+  for (let offset = 0; offset < queryPaths.length; offset += HYDRATE_PATH_BATCH_SIZE) {
+    const batchPaths = queryPaths.slice(offset, offset + HYDRATE_PATH_BATCH_SIZE)
+    let mediaPage
+    try {
+      mediaPage = host.ext.media.list({ paths: batchPaths, limit: 100 })
+    } catch {
+      if (offset === 0) return withSubfolders
+      break
+    }
+    for (const m of mediaPage?.items || []) {
+      if (!m?.id) continue
+      const mPath = normalizeRelPath(m.path || "")
+      if (!mPath || hitByPath.has(mPath)) continue
+      const isEpisode = String(m.itemType || "") === "Episode"
+      const targetMediaId = isEpisode && Number(m.seriesId) > 0 ? Number(m.seriesId) : Number(m.id)
+      const targetType = isEpisode && Number(m.seriesId) > 0 ? "Series" : String(m.itemType || "Movie")
+      const hostTmdbId =
+        Number(isEpisode ? m.topTmdbId || m.parentTmdbId || m.tmdbId || 0 : m.tmdbId || m.topTmdbId || m.parentTmdbId || 0) || 0
+      const hostTitle = isEpisode ? String(m.seriesTitle || "") : String(m.title || "")
+      const hostOriginalTitle = isEpisode ? "" : String(m.originalTitle || "")
+      const hostYear = Number(m.productionYear || 0) || 0
+      const hit = {
+        mediaId: targetMediaId,
+        episodeMediaId: isEpisode ? Number(m.id) : 0,
+        mediaItemType: targetType,
+        hostTmdbId,
+        hostTitle,
+        hostOriginalTitle,
+        hostYear,
+        poster: String(m.poster || ""),
+      }
+      hitByPath.set(mPath, hit)
+      hitByPath.set(`/${mPath}`, hit)
+    }
   }
-  const matchedByIdx = new Map()
-  for (const m of mediaPage?.items || []) {
-    if (!m?.id) continue
-    const mPath = normalizeRelPath(m.path || "")
-    const idx = samplePathToItemIdx.get(mPath) ?? samplePathToItemIdx.get(`/${mPath}`)
-    if (idx === undefined || matchedByIdx.has(idx)) continue
-    const isEpisode = String(m.itemType || "") === "Episode"
-    const targetMediaId = isEpisode && Number(m.seriesId) > 0 ? Number(m.seriesId) : Number(m.id)
-    const targetType = isEpisode && Number(m.seriesId) > 0 ? "Series" : String(m.itemType || "Movie")
-    const hostTmdbId = Number(m.tmdbId || m.topTmdbId || m.parentTmdbId || 0) || 0
-    matchedByIdx.set(idx, {
-      mediaId: targetMediaId,
-      episodeMediaId: isEpisode ? Number(m.id) : 0,
-      mediaItemType: targetType,
-      hostTmdbId,
-      poster: String(m.poster || ""),
+  return withSubfolders.map((item) => {
+    const subfolders = (item.subfolders || []).map((sub) => {
+      const sh = sub.sampleStrmPath ? hitByPath.get(sub.sampleStrmPath) : null
+      return sh
+        ? {
+            ...sub,
+            mediaId: sh.mediaId,
+            episodeMediaId: sh.episodeMediaId,
+            mediaItemType: sh.mediaItemType,
+            hostTmdbId: sh.hostTmdbId,
+            hostTitle: sh.hostTitle,
+            hostOriginalTitle: sh.hostOriginalTitle,
+            hostYear: sh.hostYear,
+            poster: sh.poster || "",
+          }
+        : sub
     })
-  }
-  return withSubfolders.map((item, idx) => {
-    const hit = matchedByIdx.get(idx)
+    const firstPath = normalizeRelPath(item?.files?.[0]?.strmPath || "")
+    const hit = (firstPath && hitByPath.get(firstPath)) || subfolders.find((s) => Number(s.mediaId || 0) > 0) || null
     return hit
       ? {
           ...item,
+          subfolders,
           mediaId: hit.mediaId,
-          episodeMediaId: hit.episodeMediaId,
+          episodeMediaId: hit.episodeMediaId || 0,
           mediaItemType: hit.mediaItemType,
-          hostTmdbId: hit.hostTmdbId,
+          hostTmdbId: hit.hostTmdbId || 0,
+          hostTitle: hit.hostTitle || "",
+          hostOriginalTitle: hit.hostOriginalTitle || "",
+          hostYear: hit.hostYear || 0,
           poster: hit.poster || item.poster || "",
         }
-      : item
+      : { ...item, subfolders }
   })
+}
+
+function buildImportedDriveMediaCatalog(reconciledList) {
+  const byKey = new Map()
+  const addEntry = (provider, recId, entry) => {
+    const mediaId = Number(entry?.mediaId || 0)
+    if (!isSupportedProvider(provider) || mediaId <= 0) return
+    const key = `${provider}:${mediaId}`
+    let existing = byKey.get(key)
+    if (!existing) {
+      existing = {
+        id: String(recId || ""),
+        provider,
+        mediaId,
+        mediaItemType: String(entry.mediaItemType || ""),
+        mediaType: String(entry.mediaType || (entry.mediaItemType === "Series" ? "tv" : "movie")),
+        tmdbId: Number(entry.hostTmdbId || entry.tmdbId || 0) || 0,
+        year: Number(entry.hostYear || entry.year || 0) || 0,
+        titles: [],
+        seasons: [],
+        poster: String(entry.poster || ""),
+      }
+      byKey.set(key, existing)
+    }
+    if (!existing.tmdbId && (entry.hostTmdbId || entry.tmdbId)) {
+      existing.tmdbId = Number(entry.hostTmdbId || entry.tmdbId) || 0
+    }
+    if (!existing.year && (entry.hostYear || entry.year)) {
+      existing.year = Number(entry.hostYear || entry.year) || 0
+    }
+    if (!existing.poster && entry.poster) {
+      existing.poster = String(entry.poster)
+    }
+    for (const rawTitle of [entry.hostTitle, entry.title, entry.hostOriginalTitle]) {
+      const t = String(rawTitle || "").trim()
+      if (t && !existing.titles.includes(t)) existing.titles.push(t)
+    }
+    for (const s of entry.seasons || []) {
+      const n = Number(s)
+      if (n > 0 && !existing.seasons.includes(n)) existing.seasons.push(n)
+    }
+  }
+
+  for (const rec of reconciledList || []) {
+    const provider = String(rec?.provider || "").trim()
+    if (!isSupportedProvider(provider)) continue
+    const subs = Array.isArray(rec.subfolders) ? rec.subfolders : []
+    if (subs.length > 0) {
+      for (const sub of subs) {
+        const effectiveSub = subs.length === 1 && !sub.mediaId && rec.mediaId
+          ? { ...sub, mediaId: rec.mediaId, mediaItemType: rec.mediaItemType, hostTmdbId: rec.hostTmdbId, hostTitle: rec.hostTitle, hostOriginalTitle: rec.hostOriginalTitle, hostYear: rec.hostYear, poster: rec.poster }
+          : sub
+        addEntry(provider, rec.id, effectiveSub)
+        if (subs.length === 1 && rec.title) {
+          addEntry(provider, rec.id, { ...effectiveSub, title: rec.title })
+        }
+      }
+    } else if (Number(rec.mediaId || 0) > 0) {
+      addEntry(provider, rec.id, { ...rec, seasons: extractSeasonsFromFiles(rec.files) })
+    }
+  }
+  return [...byKey.values()]
 }
 
 function getReconciledTransferredList(settings) {
@@ -585,6 +707,54 @@ function ensureAndScanCloudLibrary(settings) {
     }
     throw err
   }
+}
+
+function findLiveLocalTransferredRecord(provider, shareId, settings) {
+  const wantKey = canonicalShareKey(provider, shareId)
+  if (!wantKey) return null
+  const rawRecords = listRawTransferredRecords()
+  let inventory = null
+  for (const rec of rawRecords) {
+    if (canonicalShareKey(rec?.provider, rec?.shareId) !== wantKey) continue
+    const files = Array.isArray(rec.files) ? rec.files : []
+    if (files.length === 0) continue
+    let liveFiles = []
+    if (typeof host.userHome?.stat === "function") {
+      liveFiles = files.filter((f) => {
+        const rel = normalizeRelPath(f?.strmPath)
+        if (!rel) return false
+        try {
+          return Boolean(host.userHome.stat(rel))
+        } catch {
+          return false
+        }
+      })
+    } else {
+      if (!inventory) inventory = scanDiskStrmInventory(settings.strmBaseDir)
+      if (inventory) {
+        liveFiles = files.filter((f) => inventory.strmFiles.has(normalizeRelPath(f?.strmPath)))
+      }
+    }
+    if (liveFiles.length > 0) {
+      return { ...rec, files: liveFiles, fileCount: liveFiles.length }
+    }
+  }
+  return null
+}
+
+function waitForHydratedMedia(record, settings, checkCancelled, maxPolls = 10, pollIntervalMs = 350) {
+  let hydrated = hydrateItemsWithHostMedia([record], settings.strmBaseDir)[0] || record
+  if (Number(hydrated?.mediaId || 0) > 0) return hydrated
+  if (typeof host.ext?.media?.list !== "function" || typeof host.sleep !== "function") {
+    return hydrated
+  }
+  for (let i = 0; i < maxPolls; i++) {
+    checkCancelled?.()
+    host.sleep(pollIntervalMs)
+    hydrated = hydrateItemsWithHostMedia([record], settings.strmBaseDir)[0] || record
+    if (Number(hydrated?.mediaId || 0) > 0) return hydrated
+  }
+  return hydrated
 }
 
 function containsHan(s) {
@@ -1056,7 +1226,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
   const isCollection = RE_MULTI_MOVIE_COLLECTION.test(String(rawTitle || ""))
   const wantYear = isCollection ? 0 : Number(year || parsedYear) || 0
   const primaryTitle = variants[0] || ""
-  if (!primaryTitle) return { poster: "", displayTitle: "", year: wantYear }
+  if (!primaryTitle) return { poster: "", displayTitle: "", year: wantYear, tmdbId: 0 }
 
   for (const queryTitle of variants) {
     const cached = readPosterCache(queryTitle, wantYear)
@@ -1065,6 +1235,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
         poster: String(cached.poster || ""),
         displayTitle: String(cached.displayTitle || queryTitle),
         year: Number(cached.year || wantYear) || 0,
+        tmdbId: Number(cached.tmdbId || 0) || 0,
       }
     }
   }
@@ -1072,6 +1243,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
   let poster = ""
   let displayTitle = primaryTitle
   let resolvedYear = wantYear
+  let resolvedTmdbId = 0
   const primaryHasHan = containsHan(primaryTitle)
   const normPrimary = normalizeMatchTitle(primaryTitle)
 
@@ -1084,6 +1256,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
           const bestPoster = String(best.PosterURL || best.posterUrl || best.poster || "")
           if (bestPoster) {
             poster = bestPoster
+            resolvedTmdbId = Number(best.ID || best.tmdbId || 0) || 0
             const candidateTitle = String(best.Title || best.title || "")
             if (candidateTitle) {
               if (!primaryHasHan || normalizeMatchTitle(candidateTitle) === normPrimary) {
@@ -1092,7 +1265,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
             }
             const bestYear = candidateYear(best)
             if (bestYear) resolvedYear = bestYear
-            const cachedPayload = { poster, displayTitle, year: resolvedYear }
+            const cachedPayload = { poster, displayTitle, year: resolvedYear, tmdbId: resolvedTmdbId }
             writeCacheJson(posterCacheKey(queryTitle, wantYear), cachedPayload, POSTER_CACHE_TTL_SEC)
             if (wantYear > 0 && !readPosterCache(queryTitle, 0)) {
               writeCacheJson(posterCacheKey(queryTitle, 0), cachedPayload, POSTER_CACHE_TTL_SEC)
@@ -1106,7 +1279,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
     }
   }
 
-  const entry = { poster, displayTitle, year: resolvedYear }
+  const entry = { poster, displayTitle, year: resolvedYear, tmdbId: resolvedTmdbId }
   writeCacheJson(posterCacheKey(primaryTitle, wantYear), entry, poster ? POSTER_CACHE_TTL_SEC : 3600)
   return entry
 }
@@ -1141,12 +1314,13 @@ function enrichItemsFromPosterCacheOnly(items, fallbackKeyword = "") {
             poster: String(cached.poster || ""),
             displayTitle: String(cached.displayTitle || v),
             year: Number(cached.year || keyYear) || 0,
+            tmdbId: Number(cached.tmdbId || 0) || 0,
           }
           break
         }
       }
       if (!meta) {
-        meta = { poster: "", displayTitle: primaryTitle, year: keyYear }
+        meta = { poster: "", displayTitle: primaryTitle, year: keyYear, tmdbId: 0 }
       }
       memo.set(memoKey, meta)
       if (meta.poster && meta.displayTitle) {
@@ -1159,6 +1333,7 @@ function enrichItemsFromPosterCacheOnly(items, fallbackKeyword = "") {
       poster: String(item.poster || meta.poster || ""),
       displayTitle: String((meta.poster ? meta.displayTitle : "") || item.displayTitle || meta.displayTitle || primaryTitle),
       year: Number((isCollection ? meta.year : item.year || meta.year) || 0) || 0,
+      ...(Number(item.tmdbId || meta.tmdbId || 0) > 0 ? { tmdbId: Number(item.tmdbId || meta.tmdbId || 0) } : {}),
     }
   })
 }
@@ -1196,6 +1371,7 @@ function enrichItemsWithPosters(items, fallbackKeyword = "") {
             poster: String(cached.poster || ""),
             displayTitle: String(cached.displayTitle || v),
             year: Number(cached.year || keyYear) || 0,
+            tmdbId: Number(cached.tmdbId || 0) || 0,
           }
           break
         }
@@ -1205,7 +1381,7 @@ function enrichItemsWithPosters(items, fallbackKeyword = "") {
         meta = resolvePosterMetaForTitle(rawTitle, keyYear, fallbackKeyword)
       }
       if (!meta) {
-        meta = { poster: "", displayTitle: primaryTitle, year: keyYear }
+        meta = { poster: "", displayTitle: primaryTitle, year: keyYear, tmdbId: 0 }
       }
       memo.set(memoKey, meta)
       if (meta.poster && meta.displayTitle) {
@@ -1218,6 +1394,7 @@ function enrichItemsWithPosters(items, fallbackKeyword = "") {
       poster: String(item.poster || meta.poster || ""),
       displayTitle: String((meta.poster ? meta.displayTitle : "") || item.displayTitle || meta.displayTitle || primaryTitle),
       year: Number((isCollection ? meta.year : item.year || meta.year) || 0) || 0,
+      ...(Number(item.tmdbId || meta.tmdbId || 0) > 0 ? { tmdbId: Number(item.tmdbId || meta.tmdbId || 0) } : {}),
     }
   })
 }
@@ -1450,8 +1627,10 @@ export default {
       if (!rawKeyword) return { items: [], hasMore: false, nextCursor: null, accounts, activeJobs }
 
       const settings = normalizeSettings(host.settings.all())
+      const reconciledList = getReconciledTransferredList(settings)
+      const importedMedia = page <= 1 ? buildImportedDriveMediaCatalog(reconciledList) : undefined
       const transferredByShareKey = new Map()
-      for (const rec of getReconciledTransferredList(settings)) {
+      for (const rec of reconciledList) {
         if (rec.provider && rec.shareId) {
           const sk = canonicalShareKey(rec.provider, rec.shareId)
           if (sk && !transferredByShareKey.has(sk)) transferredByShareKey.set(sk, rec)
@@ -1462,7 +1641,15 @@ export default {
       const directShare = parseShareLink(rawKeyword)
       if (directShare) {
         if (driveFilter !== "all" && driveFilter !== directShare.provider) {
-          return { items: [], total: 0, hasMore: false, nextCursor: null, accounts, activeJobs }
+          return {
+            items: [],
+            ...(importedMedia !== undefined ? { importedMedia } : {}),
+            total: 0,
+            hasMore: false,
+            nextCursor: null,
+            accounts,
+            activeJobs,
+          }
         }
         const sk = canonicalShareKey(directShare.provider, directShare.shareId)
         const existing = sk ? transferredByShareKey.get(sk) : null
@@ -1485,6 +1672,7 @@ export default {
         const items = enrichItemsWithPosters([directItem], existing?.title || "")
         return {
           items,
+          ...(importedMedia !== undefined ? { importedMedia } : {}),
           total: items.length,
           hasMore: false,
           nextCursor: null,
@@ -1559,6 +1747,7 @@ export default {
       const enrichedItems = enrichItemsFromPosterCacheOnly(sorted, effectiveKeyword)
       return {
         items: enrichedItems,
+        ...(importedMedia !== undefined ? { importedMedia } : {}),
         hasMore: Boolean(baseResult.hasMore),
         nextCursor: baseResult.nextCursor || null,
         tgCooldownSkipped: Boolean(baseResult.tgCooldownSkipped),
@@ -1605,11 +1794,12 @@ export default {
       for (const item of enriched) {
         const key = String(item?.shareKey || "").trim()
         if (!key) continue
-        if (item.poster || item.displayTitle || item.year) {
+        if (item.poster || item.displayTitle || item.year || item.tmdbId) {
           posters[key] = {
             poster: String(item.poster || ""),
             displayTitle: String(item.displayTitle || ""),
             year: Number(item.year || 0) || 0,
+            ...(Number(item.tmdbId || 0) > 0 ? { tmdbId: Number(item.tmdbId) } : {}),
           }
         }
       }
@@ -1687,6 +1877,35 @@ export default {
         let targetDirId = String(resume?.targetDirId || "")
         let shareTitle = String(input.title || resume?.shareTitle || "")
         let preloadedVideos = []
+
+        if (!targetDirId) {
+          const existingLocal = findLiveLocalTransferredRecord(input.provider, input.shareId, settings)
+          if (existingLocal) {
+            report(80, "检测到本地已有片源，正在恢复云盘媒体库索引...", {
+              stage: "scanning_library",
+              fileCount: existingLocal.fileCount,
+            })
+            let libraryId = 0
+            try {
+              libraryId = Number(ensureAndScanCloudLibrary(settings)?.id || 0)
+            } catch (err) {
+              host.log.warn("ensureAndScan failed", { error: String(err?.message || err) })
+            }
+            const refreshedRecord = {
+              ...existingLocal,
+              libraryId: libraryId || Number(existingLocal.libraryId || 0),
+              createdAt: existingLocal.createdAt || Date.now(),
+            }
+            saveTransferredRecord(refreshedRecord)
+            report(95, "正在等待影视媒体库索引...", { stage: "indexing_media" })
+            const hydratedLocal = waitForHydratedMedia(refreshedRecord, settings, checkCancelled, 15, 400)
+            report(100, `完成：已恢复 ${refreshedRecord.fileCount} 个 .strm 媒体库索引`, {
+              stage: "done",
+              fileCount: refreshedRecord.fileCount,
+            })
+            return hydratedLocal
+          }
+        }
 
         if (!targetDirId) {
           report(10, `正在转存到${providerLabel(input.provider)}...`, {
@@ -1813,11 +2032,13 @@ export default {
           createdAt: Date.now(),
         }
         saveTransferredRecord(record)
+        report(95, "正在等待影视媒体库索引...", { stage: "indexing_media" })
+        const hydratedRecord = waitForHydratedMedia(record, settings, checkCancelled, 10, 350)
         report(100, `完成：已生成 ${writeOutcome.writtenFiles.length} 个 .strm 并触发媒体库扫描`, {
           stage: "done",
           fileCount: writeOutcome.writtenFiles.length,
         })
-        return record
+        return hydratedRecord
       },
     },
   },

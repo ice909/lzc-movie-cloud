@@ -1,24 +1,8 @@
 export const CLOUD_EN_TRANSLATIONS = {
-  // Manifest & settings metadata (resolved by host plugin views)
+  // Manifest metadata (resolved by host plugin views)
   "manifest.name": "Cloud Drive",
   "manifest.description":
     "Search aggregated cloud drive sources and play directly via Guangya, 115, and Quark Drive with matched posters and source lists.",
-  "settings.enableMelost.label": "Enable Melost Search",
-  "settings.enableMelost.description":
-    "Aggregated cloud drive search source with direct access and multi-page lookup",
-  "settings.enableTelegram.label": "Enable Telegram Channel Search",
-  "settings.enableTelegram.description":
-    "Search public Telegram resource channels (auto 5-minute cooldown when unreachable)",
-  "settings.telegramChannels.label": "Telegram Channels (one per line or comma-separated)",
-  "settings.pansouUrl.label": "External PanSou API URL",
-  "settings.pansouUrl.description":
-    "Optional self-hosted PanSou service URL (leave blank to use built-in Melost and Telegram search)",
-  "settings.transferRootDir.label": "Cloud Save Root Folder",
-  "settings.cloudLibraryName.label": "Local .strm Library Name",
-  "settings.strmBaseDir.label": "Home Directory .strm Path",
-  "settings.preferProxyStream.label": "Force Go Stream Proxy",
-  "settings.preferProxyStream.description":
-    "Quark uses proxy by default; enable to also proxy 115 and Guangya streams through the host to avoid CORS or hotlink issues",
 
   // Providers & drives
   云盘片源: "Cloud Drive",

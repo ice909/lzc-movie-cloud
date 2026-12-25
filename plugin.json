@@ -2,7 +2,7 @@
   "apiVersion": "2.0",
   "id": "cloud",
   "name": "云盘片源",
-  "version": "2.2.11",
+  "version": "2.2.12",
   "minAppVersion": "1.0.8",
   "author": "LazyCat",
   "description": "集成网盘聚合片源搜索与光鸭云盘、115网盘、夸克网盘一键播放，支持在搜索页直接展示匹配封面与片源列表。",
@@ -36,64 +36,5 @@
         "auth": "signed"
       }
     ]
-  },
-  "settings": [
-    {
-      "key": "enableMelost",
-      "label": "启用 Melost 搜索源",
-      "type": "boolean",
-      "default": true,
-      "description": "国内可直连的聚合网盘搜索源，支持多页检索"
-    },
-    {
-      "key": "enableTelegram",
-      "label": "启用 Telegram 频道搜索",
-      "type": "boolean",
-      "default": true,
-      "description": "聚合检索公开 Telegram 资源频道（不可达时自动启用 5 分钟熔断冷却）"
-    },
-    {
-      "key": "telegramChannels",
-      "dependsOn": "enableTelegram",
-      "label": "Telegram 频道（每行或逗号分隔）",
-      "type": "textarea",
-      "default": "Lsp115\nChannel_Shares_115\nvip115hot\nregeng115\ngimy115iso\nregengguangya\npan_guangya\nguangyapan_episode\nguangya_hdhive\nguangyapindao\nguangyaya2026\ndianying4k\nguoman4K\nSharePanFilms\nNetdisk_Movies\ntgsearchers7\nAliyun_4K_Movies\nQuark_Movies\nyunpanquark\nFLMdongtianfudi\nQukanMovie\nmovielover8888_film3\nseedhub_pro"
-    },
-    {
-      "key": "pansouUrl",
-      "label": "外部盘搜 API 地址",
-      "type": "string",
-      "default": "",
-      "description": "可选，如公网自建 Pansou 服务地址（留空则使用内置 Melost 与 Telegram 聚合搜索）"
-    },
-    {
-      "key": "transferRootDir",
-      "label": "网盘转存根目录名",
-      "type": "string",
-      "default": "懒猫影视转存",
-      "frontendReadable": true
-    },
-    {
-      "key": "cloudLibraryName",
-      "label": "本地 .strm 媒体库名",
-      "type": "string",
-      "default": "云盘影视",
-      "frontendReadable": true
-    },
-    {
-      "key": "strmBaseDir",
-      "label": "家目录 .strm 相对目录",
-      "type": "string",
-      "default": "云盘影视",
-      "frontendReadable": true
-    },
-    {
-      "key": "preferProxyStream",
-      "label": "强制走 Go 侧流代理",
-      "type": "boolean",
-      "default": false,
-      "frontendReadable": true,
-      "description": "夸克默认走代理；开启后 115 与光鸭也通过宿主代理转发（可避免客户端直连跨域/防盗链问题）"
-    }
-  ]
+  }
 }

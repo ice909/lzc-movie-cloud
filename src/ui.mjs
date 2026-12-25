@@ -402,17 +402,17 @@ export function register(ctx) {
   }
 
   function accountToolbarAction() {
-    const count = loggedInCount()
-    if (count > 0) {
-      return {
-        label: `账号 ${count}/${DRIVE_LIST.length}`,
-        dot: "success",
-        onClick: () => openAccountDialog(),
-      }
-    }
     return {
-      label: "登录网盘",
-      tone: "primary",
+      get label() {
+        const count = loggedInCount()
+        return count > 0 ? `账号 ${count}/${DRIVE_LIST.length}` : "登录网盘"
+      },
+      get tone() {
+        return loggedInCount() > 0 ? undefined : "primary"
+      },
+      get dot() {
+        return loggedInCount() > 0 ? "success" : undefined
+      },
       onClick: () => openAccountDialog(),
     }
   }
@@ -756,6 +756,7 @@ export function register(ctx) {
         const manualSubmitting = ref(false)
         const actionBusy = ref(false)
         let pollTimer = null
+        let dialogUnmounted = false
 
         function clearQrPoll() {
           if (pollTimer) {
@@ -766,6 +767,7 @@ export function register(ctx) {
 
         async function loadQr(provider) {
           clearQrPoll()
+          if (dialogUnmounted) return
           qrData.value = null
           qrStatus.value = defaultQrPrompt(provider)
           if (accountsState[provider]?.loggedIn) return
@@ -773,11 +775,12 @@ export function register(ctx) {
           qrLoading.value = true
           try {
             const res = await ctx.plugin.invoke("startQRLogin", { provider })
-            if (activeTab.value !== provider) return
+            if (dialogUnmounted || activeTab.value !== provider) return
             qrData.value = res
             qrStatus.value = res.message || defaultQrPrompt(provider)
             scheduleQrPoll(res.sessionId, provider)
           } catch (err) {
+            if (dialogUnmounted) return
             qrStatus.value = String(err?.message || "获取二维码失败")
           } finally {
             qrLoading.value = false
@@ -786,11 +789,12 @@ export function register(ctx) {
 
         function scheduleQrPoll(sessionId, provider, failCount = 0) {
           clearQrPoll()
+          if (dialogUnmounted) return
           pollTimer = setTimeout(async () => {
-            if (activeTab.value !== provider || !sessionId) return
+            if (dialogUnmounted || activeTab.value !== provider || !sessionId) return
             try {
               const res = await ctx.plugin.invoke("pollQRLogin", { sessionId })
-              if (activeTab.value !== provider) return
+              if (dialogUnmounted || activeTab.value !== provider) return
               if (res?.status === "confirmed") {
                 if (res.accounts) syncAccounts(res.accounts)
                 else accountsState[provider] = { loggedIn: true, nickname: res.account?.nickname || "" }
@@ -905,6 +909,7 @@ export function register(ctx) {
         })
 
         onBeforeUnmount(() => {
+          dialogUnmounted = true
           clearQrPoll()
           accountDialogOpen = false
           activeAccountDialog = null
@@ -918,7 +923,7 @@ export function register(ctx) {
 
           const tabItems = DRIVE_LIST.map((d) => ({
             key: d.key,
-            label: accountsState[d.key]?.loggedIn ? `${d.label} ●` : d.label,
+            label: d.label,
           }))
 
           const bodyNode = acc.loggedIn

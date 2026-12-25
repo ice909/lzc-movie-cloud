@@ -2686,3 +2686,155 @@ test("substring keyword search ('小卖部') prioritizes '资源名称：云边�
 
   uiReg.dispose()
 })
+
+test("account toolbarAction updates reactively without re-searching and account dialog tabs omit status dots", async () => {
+  const uiCode = fs.readFileSync(path.join(ROOT, "dist/ui.mjs"), "utf8")
+  const uiNoImport = uiCode
+    .replace(/^\s*import\s+\{[^}]+\}\s+from\s+["']vue["'];?/m, "")
+    .replace(/\bexport\s*\{[^}]*\bregister\b[^}]*\};?\s*$/m, "")
+    .replace(/\bexport\s+function\s+register\b/, "function register")
+
+  const mountedHooks = []
+  const unmountHooks = []
+  const TabsStub = { name: "Tabs" }
+  const ButtonStub = { name: "Button" }
+  const ProgressStub = { name: "Progress" }
+  let openedDialog = null
+  let loggedInAccounts = [{ provider: "quark", loggedIn: true, nickname: "夸父8482", detail: "SUPER_VIP" }]
+
+  const uiSandbox = {
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    JSON,
+    Promise,
+    Set,
+    Map,
+    clearTimeout,
+    setTimeout,
+    clearInterval,
+    setInterval,
+    Teleport: "Teleport",
+    computed: (fn) => ({ get value() { return fn() } }),
+    defineComponent: (def) => def,
+    h: (type, props, children) => ({ type, props, children }),
+    nextTick: async (cb) => { if (typeof cb === "function") cb() },
+    onBeforeUnmount: (fn) => { unmountHooks.push(fn) },
+    onMounted: (fn) => { mountedHooks.push(fn) },
+    reactive: (obj) => obj,
+    ref: (v) => ({ value: v }),
+    watch: (_src, cb, opts) => { if (opts?.immediate) cb() },
+  }
+  vm.createContext(uiSandbox)
+  const regFn = new vm.Script(`${uiNoImport}\nregister;`, { filename: "dist/ui.mjs" }).runInContext(uiSandbox)
+
+  const uiReg = regFn({
+    ui: {
+      components: {
+        PosterCard: { name: "PosterCard" },
+        Button: ButtonStub,
+        Tabs: TabsStub,
+        Textarea: { name: "Textarea" },
+        Loading: { name: "Loading" },
+        Tag: { name: "Tag" },
+        Progress: ProgressStub,
+      },
+      openDialog: (opts) => {
+        openedDialog = opts
+        return { close() {} }
+      },
+      toast: { info() {}, success() {}, error() {}, warning() {} },
+    },
+    plugin: {
+      invoke: async (action) => {
+        if (action === "search") {
+          return {
+            items: [],
+            driveCounts: { all: 0, quark: 0, "115": 0, guangya: 0 },
+            accounts: [],
+            activeJobs: [],
+          }
+        }
+        if (action === "getAccounts") {
+          return { accounts: loggedInAccounts }
+        }
+        if (action === "logoutAccount") {
+          loggedInAccounts = [{ provider: "quark", loggedIn: false }]
+          return { accounts: loggedInAccounts }
+        }
+        if (action === "startQRLogin") {
+          return { sessionId: "qr_1", qrImageDataUri: "data:image/png;base64,AA==", message: "请扫码" }
+        }
+        return {}
+      },
+    },
+  })
+
+  const searchSec = uiReg.searchSections[0]
+  const pageRes = await searchSec.search({
+    keyword: "甄嬛传",
+    page: 1,
+    pageSize: 24,
+    filters: { driveType: "all" },
+    sort: "default",
+  })
+
+  const action = pageRes.toolbarActions[0]
+  assert.equal(action.label, "登录网盘")
+  assert.equal(action.tone, "primary")
+  assert.equal(action.dot, undefined)
+
+  // Open account dialog and run its mounted hook (simulates logging in / syncing accounts)
+  action.onClick()
+  assert.ok(openedDialog && openedDialog.component)
+  const renderDialog = openedDialog.component.setup()
+  for (const hook of mountedHooks.splice(0)) {
+    await hook()
+  }
+
+  // Toolbar action reflects login immediately without another search() call
+  assert.equal(action.label, "账号 1/3")
+  assert.equal(action.dot, "success")
+  assert.equal(action.tone, undefined)
+  assert.equal(searchSec.toolbarActions[0].label, "账号 1/3")
+
+  // Account dialog Tabs must NOT append a dot ("●") to logged-in drive labels
+  const dialogTree = renderDialog()
+  const tabsNode = dialogTree.children.find((n) => n && n.type === TabsStub)
+  assert.ok(tabsNode, "expected Tabs vnode in account dialog")
+  assert.deepEqual(
+    Array.from(tabsNode.props.items, (it) => it.label),
+    ["夸克网盘", "115网盘", "光鸭云盘"]
+  )
+  assert.ok(tabsNode.props.items.every((it) => !it.label.includes("●")))
+
+  // Clicking logout updates the same toolbarAction back to "登录网盘"
+  const findButtons = (node, acc = []) => {
+    if (!node || typeof node !== "object") return acc
+    if (node.type === ButtonStub) acc.push(node)
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) findButtons(child, acc)
+    }
+    return acc
+  }
+  const logoutBtn = findButtons(dialogTree).find(
+    (b) => typeof b.children === "function" && b.children() === "退出登录"
+  )
+  assert.ok(logoutBtn, "expected logout button")
+  await logoutBtn.props.onClick()
+
+  assert.equal(action.label, "登录网盘")
+  assert.equal(action.tone, "primary")
+  assert.equal(action.dot, undefined)
+
+  for (const hook of unmountHooks.splice(0)) {
+    hook()
+  }
+  uiReg.dispose()
+})

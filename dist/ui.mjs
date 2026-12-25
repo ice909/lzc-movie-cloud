@@ -74,20 +74,210 @@ function formatCredentialImportError(err) {
   return INVALID_CREDENTIAL_MESSAGE;
 }
 
+// src/i18n.mjs
+var CLOUD_EN_TRANSLATIONS = {
+  // Manifest & settings metadata (resolved by host plugin views)
+  "manifest.name": "Cloud Drive",
+  "manifest.description": "Search aggregated cloud drive sources and play directly via Guangya, 115, and Quark Drive with matched posters and source lists.",
+  "settings.enableMelost.label": "Enable Melost Search",
+  "settings.enableMelost.description": "Aggregated cloud drive search source with direct access and multi-page lookup",
+  "settings.enableTelegram.label": "Enable Telegram Channel Search",
+  "settings.enableTelegram.description": "Search public Telegram resource channels (auto 5-minute cooldown when unreachable)",
+  "settings.telegramChannels.label": "Telegram Channels (one per line or comma-separated)",
+  "settings.pansouUrl.label": "External PanSou API URL",
+  "settings.pansouUrl.description": "Optional self-hosted PanSou service URL (leave blank to use built-in Melost and Telegram search)",
+  "settings.transferRootDir.label": "Cloud Save Root Folder",
+  "settings.cloudLibraryName.label": "Local .strm Library Name",
+  "settings.strmBaseDir.label": "Home Directory .strm Path",
+  "settings.preferProxyStream.label": "Force Go Stream Proxy",
+  "settings.preferProxyStream.description": "Quark uses proxy by default; enable to also proxy 115 and Guangya streams through the host to avoid CORS or hotlink issues",
+  // Providers & drives
+  云盘片源: "Cloud Drive",
+  "集成网盘聚合片源搜索与光鸭云盘、115网盘、夸克网盘一键播放，支持在搜索页直接展示匹配封面与片源列表。": "Search aggregated cloud drive sources and play directly via Guangya, 115, and Quark Drive with matched posters and source lists.",
+  夸克网盘: "Quark Drive",
+  夸克: "Quark",
+  "115网盘": "115 Drive",
+  "115": "115",
+  光鸭云盘: "Guangya Drive",
+  光鸭: "Guangya",
+  网盘: "Cloud Drive",
+  "请使用夸克 App 扫码登录": "Scan with the Quark app to sign in",
+  "请使用 115 App 扫码登录": "Scan with the 115 app to sign in",
+  "请使用光鸭云盘 App 或微信扫码登录": "Scan with the Guangya Drive app or WeChat to sign in",
+  "请使用{{drive}} App 扫码登录": "Scan with the {{drive}} app to sign in",
+  // Search section, filters, sorts, toolbar & empty states
+  全部: "All",
+  综合推荐: "Recommended",
+  最新发布: "Latest",
+  "账号 {{count}}/{{total}}": "Accounts {{count}}/{{total}}",
+  登录网盘: "Sign in",
+  "未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库": "No cloud drive sources found. You can also paste a Quark, 115, or Guangya share link directly.",
+  管理网盘账号: "Manage Accounts",
+  "已按片名「{{keyword}}」检索": 'Searched by title "{{keyword}}"',
+  // Cards, list rows & transfer stages
+  未命名资源: "Untitled",
+  已就绪: "Ready",
+  "{{count}}源": "{{count}} sources",
+  分享链接: "Share link",
+  "准备中…": "Preparing...",
+  "准备中 {{percent}}%": "Preparing {{percent}}%",
+  "正在索引…": "Indexing...",
+  播放: "Play",
+  转存: "Save",
+  影片: "Media",
+  该资源: "this item",
+  入库失败: "Import failed",
+  未能启动播放准备任务: "Failed to start playback preparation task",
+  "片源不可用，自动切换{{drive}}备用源…": "Source unavailable, switching to backup {{drive}} source...",
+  "请先登录{{drive}}网盘，登录后将自动播放《{{title}}》": 'Please sign in to {{drive}} first. "{{title}}" will play automatically once signed in.',
+  // Account dialog & QR / manual login
+  网盘账号: "Cloud Accounts",
+  "{{drive}}登录": "Sign in to {{drive}}",
+  "{{drive}}网盘登录成功": "Signed in to {{drive}}",
+  "{{drive}}登录成功": "Signed in to {{drive}}",
+  "已退出{{drive}}网盘": "Signed out of {{drive}}",
+  退出失败: "Sign out failed",
+  账号与会员状态已刷新: "Account & membership status refreshed",
+  刷新失败: "Refresh failed",
+  刚刚: "Just now",
+  "{{drive}}账号": "{{drive}} Account",
+  "{{drive}} · 授权有效": "{{drive}} · Authorized",
+  已登录: "Signed in",
+  所属渠道: "Provider",
+  "会员 / 详情": "Membership / Details",
+  普通账号: "Standard Account",
+  最近同步: "Last Synced",
+  空间告警: "Low Storage",
+  空间容量: "Storage",
+  "{{used}} / {{total}}（剩余 {{free}}）": "{{used}} / {{total}} ({{free}} free)",
+  刷新状态: "Refresh",
+  退出登录: "Sign Out",
+  "手动导入 {{drive}} {{credential}}": "Import {{drive}} {{credential}}",
+  "若扫码受限，可从网页端复制有效凭证粘贴到下方，提交后自动校验并保存。": "If QR sign-in is unavailable, copy a valid credential from the web client and paste it below to verify and save.",
+  "粘贴 {{drive}} {{credential}}...": "Paste {{drive}} {{credential}}...",
+  返回扫码: "Back to QR",
+  验证并登录: "Verify & Sign In",
+  "{{drive}}登录二维码": "{{drive}} sign-in QR code",
+  二维码加载失败: "Failed to load QR code",
+  获取二维码失败: "Failed to load QR code",
+  "二维码已失效，请点击刷新": "QR code expired. Click refresh to try again.",
+  "轮询扫码状态失败，请点击刷新重试": "Failed to check scan status. Click refresh to retry.",
+  刷新二维码: "Refresh QR",
+  "改用 {{credential}} 登录": "Use {{credential}} instead",
+  // Release tags & account detail tokens
+  杜比视界: "Dolby Vision",
+  全景声: "Atmos",
+  国粤双语: "Mandarin & Cantonese",
+  内封简繁: "ZH Sub",
+  中字: "ZH Sub",
+  高码: "High Bitrate",
+  全集: "Complete",
+  "ISO 原盘镜像": "ISO Image",
+  压缩包: "Archive",
+  "VIP 用户": "VIP",
+  普通用户: "Standard",
+  已授权: "Authorized",
+  夸克用户: "Quark User",
+  // Backend & provider status / error copy
+  "登录凭证无效或已过期，请重新获取": "Invalid or expired credential. Please obtain a new one.",
+  "网络连接异常，请稍后重试": "Network error. Please try again later.",
+  二维码会话已过期: "QR session expired",
+  不支持的扫码协议: "Unsupported QR login provider",
+  "二维码已过期，请重新生成": "QR code expired. Please refresh.",
+  "二维码已过期，请点击刷新": "QR code expired. Please refresh.",
+  二维码已过期: "QR code expired. Please refresh.",
+  二维码已取消或过期: "QR code cancelled or expired",
+  授权已取消或过期: "Authorization cancelled or expired",
+  "已扫码，请在夸克 App 上点击确认": "Scanned. Please confirm in the Quark app.",
+  "已扫码，请在 115 App 上点击确认登录": "Scanned. Please confirm sign-in in the 115 app.",
+  "夸克登录票据为空，请刷新二维码重试": "Empty Quark login ticket. Please refresh the QR code.",
+  夸克登录校验失败: "Quark sign-in verification failed",
+  光鸭登录校验失败: "Guangya sign-in verification failed",
+  "无法识别的网盘分享链接（目前支持夸克、115、光鸭）": "Unrecognized share link (Quark, 115, and Guangya are supported)",
+  任务已取消: "Task cancelled",
+  该网盘暂未启用转存协议: "Transfer is not enabled for this drive",
+  转存目录中未找到可播放的视频文件: "No playable video files found in the saved folder",
+  "该分享已失效，文件已被分享者删除": "This share link has expired or was deleted by the owner",
+  "获取夸克分享令牌失败（可能已失效或密码错误）": "Failed to access Quark share (link may be expired or password incorrect)",
+  "该夸克分享为蓝光原盘 ISO 镜像，不支持网盘直连流播，请选择 MP4 / MKV / REMUX 片源": "This Quark share is a Blu-ray ISO image and cannot be streamed directly. Please pick an MP4, MKV, or REMUX source.",
+  "该光鸭分享为蓝光原盘 ISO 镜像，不支持网盘直连流播，请选择 MP4 / MKV / REMUX 片源": "This Guangya share is a Blu-ray ISO image and cannot be streamed directly. Please pick an MP4, MKV, or REMUX source.",
+  "该夸克分享为压缩包（.zip/.rar），无法直接播放，请切换其他片源": "This Quark share is an archive (.zip/.rar) and cannot be played directly. Please choose another source.",
+  "该夸克分享为压缩包（.zip/.rar），不支持直接播放，请选择非压缩包片源": "This Quark share is an archive (.zip/.rar) and cannot be played directly. Please choose another source.",
+  "该光鸭分享为压缩包（.zip/.rar），无法直接播放，请切换其他非压缩包片源": "This Guangya share is an archive (.zip/.rar) and cannot be played directly. Please choose another source.",
+  "夸克 Cookie 不能为空": "Quark Cookie cannot be empty",
+  "夸克 Cookie 无效或已过期": "Quark Cookie is invalid or expired",
+  "115 Cookie 不能为空": "115 Cookie cannot be empty",
+  "光鸭 Token 或 RefreshToken 不能为空": "Guangya Token or RefreshToken cannot be empty",
+  "尚未登录光鸭云盘，请先扫码登录": "Not signed in to Guangya Drive. Please scan the QR code first.",
+  网盘搜索源暂时不可用: "Cloud search sources are temporarily unavailable",
+  "网盘搜索源暂时不可用（{{detail}}）": "Cloud search sources are temporarily unavailable ({{detail}})",
+  "不支持的网盘类型: {{detail}}": "Unsupported cloud drive: {{detail}}",
+  "账号未登录: {{detail}}": "Account not signed in: {{detail}}",
+  "光鸭分享已失效或无法访问: {{detail}}": "Guangya share expired or inaccessible: {{detail}}",
+  "光鸭转存失败: {{detail}}": "Guangya transfer failed: {{detail}}",
+  "获取 115 二维码失败: {{detail}}": "Failed to get 115 QR code: {{detail}}",
+  "115 登录确认失败: {{detail}}": "115 sign-in confirmation failed: {{detail}}"
+};
+var CLOUD_TRANSLATIONS = {
+  en: CLOUD_EN_TRANSLATIONS
+};
+function createPluginTranslator(ctx) {
+  if (typeof ctx?.ui?.registerTranslations === "function") {
+    ctx.ui.registerTranslations(CLOUD_TRANSLATIONS);
+  }
+  return function t(key, params) {
+    if (typeof ctx?.ui?.t === "function") {
+      return ctx.ui.t(key, params);
+    }
+    const text = String(key ?? "");
+    if (!params) return text;
+    return text.replace(
+      /\{\{\s*([^}\s]+)\s*\}\}/g,
+      (match, name) => Object.prototype.hasOwnProperty.call(params, name) && params[name] !== void 0 && params[name] !== null ? String(params[name]) : match
+    );
+  };
+}
+function localizeTag(tag, t) {
+  const raw = String(tag || "").trim();
+  if (!raw) return "";
+  return t(raw);
+}
+function localizeAccountDetail(detail, t) {
+  const raw = String(detail || "").trim();
+  if (!raw) return "";
+  return raw.split(/\s*·\s*/).map((part) => {
+    const trimmed = part.trim();
+    return trimmed ? t(trimmed) : "";
+  }).filter(Boolean).join(" · ");
+}
+var DYNAMIC_BACKEND_PATTERNS = [
+  { re: /^网盘搜索源暂时不可用（(.+)）$/, key: "网盘搜索源暂时不可用（{{detail}}）" },
+  { re: /^不支持的网盘类型:\s*(.+)$/, key: "不支持的网盘类型: {{detail}}" },
+  { re: /^账号未登录:\s*(.+)$/, key: "账号未登录: {{detail}}", translateDetail: true },
+  { re: /^光鸭分享已失效或无法访问:\s*(.+)$/, key: "光鸭分享已失效或无法访问: {{detail}}" },
+  { re: /^光鸭转存失败:\s*(.+)$/, key: "光鸭转存失败: {{detail}}" },
+  { re: /^获取 115 二维码失败:\s*(.+)$/, key: "获取 115 二维码失败: {{detail}}" },
+  { re: /^115 登录确认失败:\s*(.+)$/, key: "115 登录确认失败: {{detail}}" }
+];
+function localizeBackendMessage(rawMessage, t, fallbackKey = "") {
+  const raw = String(rawMessage || "").trim();
+  if (!raw) return fallbackKey ? t(fallbackKey) : "";
+  for (const entry of DYNAMIC_BACKEND_PATTERNS) {
+    const match = entry.re.exec(raw);
+    if (match?.[1]) {
+      const detail = entry.translateDetail ? t(match[1].trim()) : match[1].trim();
+      return t(entry.key, { detail });
+    }
+  }
+  return t(raw);
+}
+
 // src/ui.mjs
 var DRIVE_LIST = [
   { key: "quark", label: "夸克网盘", short: "夸克", credentialLabel: "Cookie", qrPrompt: "请使用夸克 App 扫码登录" },
   { key: "115", label: "115网盘", short: "115", credentialLabel: "Cookie", qrPrompt: "请使用 115 App 扫码登录" },
   { key: "guangya", label: "光鸭云盘", short: "光鸭", credentialLabel: "Access Token", qrPrompt: "请使用光鸭云盘 App 或微信扫码登录" }
 ];
-function driveShortLabel(driveType) {
-  const hit = DRIVE_LIST.find((d) => d.key === driveType);
-  return hit ? hit.short : String(driveType || "网盘");
-}
-function defaultQrPrompt(driveType) {
-  const hit = DRIVE_LIST.find((d) => d.key === driveType);
-  return hit?.qrPrompt || `请使用${driveShortLabel(driveType)} App 扫码登录`;
-}
 var MAX_POSTER_ENRICH_BATCH = 6;
 var RE_TMDB_POSTER_URL = new RegExp(
   "^https://(image\\.tmdb\\.org|" + ["tmdb", "services", "lazycat", "cloud"].join("\\.") + ")(/t/p/)([^/]+)(/.+)$",
@@ -168,13 +358,13 @@ function jobProgressValue(job) {
   if (job?.status === "queued") return 10;
   return 15;
 }
-function summarizeStage(job) {
-  if (!job) return "准备中…";
+function summarizeStage(job, t) {
+  if (!job) return t("准备中…");
   if (typeof job.progress === "number" && Number.isFinite(job.progress) && job.progress > 0 && job.progress < 100) {
-    return `准备中 ${Math.round(job.progress)}%`;
+    return t("准备中 {{percent}}%", { percent: Math.round(job.progress) });
   }
-  if (job.status === "queued") return "准备中…";
-  return "准备中 15%";
+  if (job.status === "queued") return t("准备中…");
+  return t("准备中 {{percent}}%", { percent: 15 });
 }
 var DEAD_LINK_ERROR_RE = /失效|不存在|已取消|已删除|已被分享者删除|分享内没有|违规|过期|空分享|无视频|未找到视频|没有可生成\s*STRM|404/i;
 function isDeadLinkErrorMessage(msg) {
@@ -212,7 +402,21 @@ function formatShortDate(raw) {
   return "";
 }
 function register(ctx) {
+  const t = createPluginTranslator(ctx);
   const UI = ctx.ui.components;
+  function driveLabel(driveType) {
+    const hit = DRIVE_LIST.find((d) => d.key === driveType);
+    return hit ? t(hit.label) : t(String(driveType || "网盘"));
+  }
+  function driveShortLabel(driveType) {
+    const hit = DRIVE_LIST.find((d) => d.key === driveType);
+    return hit ? t(hit.short) : t(String(driveType || "网盘"));
+  }
+  function defaultQrPrompt(driveType) {
+    const hit = DRIVE_LIST.find((d) => d.key === driveType);
+    if (hit?.qrPrompt) return t(hit.qrPrompt);
+    return t("请使用{{drive}} App 扫码登录", { drive: driveShortLabel(driveType) });
+  }
   const accountsState = reactive({
     quark: { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
     "115": { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
@@ -382,7 +586,7 @@ function register(ctx) {
   }
   function formatUpdatedTime(ts) {
     const n = Number(ts || 0);
-    if (!n) return "刚刚";
+    if (!n) return t("刚刚");
     const d = new Date(n);
     if (Number.isNaN(d.getTime())) return "";
     const pad = (v) => String(v).padStart(2, "0");
@@ -395,7 +599,7 @@ function register(ctx) {
     return {
       get label() {
         const count = loggedInCount();
-        return count > 0 ? `账号 ${count}/${DRIVE_LIST.length}` : "登录网盘";
+        return count > 0 ? t("账号 {{count}}/{{total}}", { count, total: DRIVE_LIST.length }) : t("登录网盘");
       },
       get tone() {
         return loggedInCount() > 0 ? void 0 : "primary";
@@ -423,7 +627,7 @@ function register(ctx) {
       const key = `${provider}:${shareId}`;
       cardStates[key] = {
         status: "loading",
-        text: summarizeStage(job),
+        text: summarizeStage(job, t),
         progress: jobProgressValue(job),
         runId: job.id
       };
@@ -485,8 +689,8 @@ function register(ctx) {
     return true;
   }
   function shortToastTitle(rawTitle, maxChars = 8) {
-    const chars = [...String(rawTitle || "影片").trim()];
-    if (chars.length === 0) return "影片";
+    const chars = [...String(rawTitle || t("影片")).trim()];
+    if (chars.length === 0) return t("影片");
     return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : chars.join("");
   }
   function pickFallbackForTransferFailure(errMsg, currentDriveType, fallbacks) {
@@ -501,7 +705,9 @@ function register(ctx) {
     return {
       nextItem,
       restFallbacks,
-      toastMsg: `片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`
+      toastMsg: t("片源不可用，自动切换{{drive}}备用源…", {
+        drive: driveShortLabel(nextItem.driveType)
+      })
     };
   }
   function pollTransferJob(key, runId, fallbackTitle, opts = {}) {
@@ -529,12 +735,12 @@ function register(ctx) {
         }
         if (job.status === "done") {
           const mediaId = Number(job.result?.mediaId || 0);
-          const doneTitle = job.result?.title || fallbackTitle || "影片";
+          const doneTitle = job.result?.title || fallbackTitle || t("影片");
           if (mediaId > 0) {
             activePollers.delete(key);
             setGroupState({
               status: "done",
-              text: "播放",
+              text: t("播放"),
               progress: 100,
               mediaId
             });
@@ -562,7 +768,7 @@ function register(ctx) {
             indexWaitCount += 1;
             setGroupState({
               status: "loading",
-              text: "正在索引…",
+              text: t("正在索引…"),
               progress: 96,
               runId
             });
@@ -576,22 +782,22 @@ function register(ctx) {
         if (job.status === "failed" || job.status === "cancelled") {
           setGroupState(null);
           activePollers.delete(key);
-          const errMsg = String(job.error || "入库失败");
+          const rawErrMsg = String(job.error || "");
           const curDrive = String(driveType || job.input?.provider || "");
           if (job.status === "failed") {
-            const fb = pickFallbackForTransferFailure(errMsg, curDrive, fallbacks);
+            const fb = pickFallbackForTransferFailure(rawErrMsg, curDrive, fallbacks);
             if (fb) {
               ctx.ui.toast.info(fb.toastMsg);
               void startItemImport(fb.nextItem, { fallbacks: fb.restFallbacks, groupKey: groupKey || key });
               return;
             }
           }
-          ctx.ui.toast.error(errMsg);
+          ctx.ui.toast.error(localizeBackendMessage(rawErrMsg, t, "入库失败"));
           return;
         }
         setGroupState({
           status: "loading",
-          text: summarizeStage(job),
+          text: summarizeStage(job, t),
           progress: jobProgressValue(job),
           runId
         });
@@ -609,7 +815,7 @@ function register(ctx) {
     const driveType = String(item?.driveType || "");
     const existingState = cardStates[key] || (groupKey !== key ? cardStates[groupKey] : null);
     const displayTitle = String(
-      resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || "该资源"
+      resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || t("该资源")
     );
     if (existingState?.status === "loading") return;
     const driveInvalidated = Boolean(driveType && invalidatedDrives[driveType]);
@@ -628,14 +834,17 @@ function register(ctx) {
     if (driveType && !accountsState[driveType]?.loggedIn) {
       openAccountDialog({
         initialProvider: driveType,
-        reason: `请先登录${driveShortLabel(driveType)}网盘，登录后将自动播放《${displayTitle}》`,
+        reason: t("请先登录{{drive}}网盘，登录后将自动播放《{{title}}》", {
+          drive: driveShortLabel(driveType),
+          title: displayTitle
+        }),
         onLoggedIn: () => {
           void startItemImport(item, { fallbacks, groupKey });
         }
       });
       return;
     }
-    const loadingState = { status: "loading", text: "准备中…", progress: 15 };
+    const loadingState = { status: "loading", text: t("准备中…"), progress: 15 };
     cardStates[key] = loadingState;
     if (groupKey !== key) cardStates[groupKey] = loadingState;
     try {
@@ -649,12 +858,12 @@ function register(ctx) {
       if (!runId) {
         delete cardStates[key];
         if (groupKey !== key) delete cardStates[groupKey];
-        ctx.ui.toast.error("未能启动播放准备任务");
+        ctx.ui.toast.error(t("未能启动播放准备任务"));
         return;
       }
       const nextState = {
         status: "loading",
-        text: summarizeStage(job),
+        text: summarizeStage(job, t),
         progress: jobProgressValue(job),
         runId
       };
@@ -669,8 +878,8 @@ function register(ctx) {
     } catch (err) {
       delete cardStates[key];
       if (groupKey !== key) delete cardStates[groupKey];
-      const msg = String(err?.message || "入库失败");
-      if (msg.includes("请先登录") && driveType) {
+      const rawMsg = String(err?.message || "");
+      if (rawMsg.includes("请先登录") && driveType) {
         accountsState[driveType] = {
           loggedIn: false,
           accountId: "",
@@ -685,20 +894,23 @@ function register(ctx) {
         };
         openAccountDialog({
           initialProvider: driveType,
-          reason: `请先登录${driveShortLabel(driveType)}网盘，登录后将自动播放《${displayTitle}》`,
+          reason: t("请先登录{{drive}}网盘，登录后将自动播放《{{title}}》", {
+            drive: driveShortLabel(driveType),
+            title: displayTitle
+          }),
           onLoggedIn: () => {
             void startItemImport(item, { fallbacks, groupKey });
           }
         });
         return;
       }
-      const fb = pickFallbackForTransferFailure(msg, driveType, fallbacks);
+      const fb = pickFallbackForTransferFailure(rawMsg, driveType, fallbacks);
       if (fb) {
         ctx.ui.toast.info(fb.toastMsg);
         void startItemImport(fb.nextItem, { fallbacks: fb.restFallbacks, groupKey });
         return;
       }
-      ctx.ui.toast.error(msg);
+      ctx.ui.toast.error(localizeBackendMessage(rawMsg, t, "入库失败"));
     }
   }
   function openAccountDialog(options = {}) {
@@ -739,11 +951,11 @@ function register(ctx) {
             const res = await ctx.plugin.invoke("startQRLogin", { provider });
             if (dialogUnmounted || activeTab.value !== provider) return;
             qrData.value = res;
-            qrStatus.value = res.message || defaultQrPrompt(provider);
+            qrStatus.value = res.message ? localizeBackendMessage(res.message, t) : defaultQrPrompt(provider);
             scheduleQrPoll(res.sessionId, provider);
           } catch (err) {
             if (dialogUnmounted) return;
-            qrStatus.value = String(err?.message || "获取二维码失败");
+            qrStatus.value = localizeBackendMessage(err?.message, t, "获取二维码失败");
           } finally {
             qrLoading.value = false;
           }
@@ -761,7 +973,7 @@ function register(ctx) {
                 else accountsState[provider] = { loggedIn: true, nickname: res.account?.nickname || "" };
                 qrData.value = null;
                 qrStatus.value = "";
-                ctx.ui.toast.success(`${driveShortLabel(provider)}网盘登录成功`);
+                ctx.ui.toast.success(t("{{drive}}网盘登录成功", { drive: driveShortLabel(provider) }));
                 if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
                   closeDialog();
                   options.onLoggedIn();
@@ -769,16 +981,24 @@ function register(ctx) {
                 return;
               }
               if (res?.status === "expired" || res?.status === "cancelled" || res?.status === "error") {
-                qrStatus.value = res.message || "二维码已失效，请点击刷新";
+                qrStatus.value = localizeBackendMessage(
+                  res.message,
+                  t,
+                  "二维码已失效，请点击刷新"
+                );
                 return;
               }
               if (res?.status !== "pending" && res?.message) {
-                qrStatus.value = res.message;
+                qrStatus.value = localizeBackendMessage(res.message, t);
               }
               scheduleQrPoll(sessionId, provider, 0);
             } catch (err) {
               if (failCount + 1 >= 3) {
-                qrStatus.value = String(err?.message || "轮询扫码状态失败，请点击刷新重试");
+                qrStatus.value = localizeBackendMessage(
+                  err?.message,
+                  t,
+                  "轮询扫码状态失败，请点击刷新重试"
+                );
                 return;
               }
               scheduleQrPoll(sessionId, provider, failCount + 1);
@@ -787,12 +1007,11 @@ function register(ctx) {
         }
         async function handleManualImport() {
           const provider = activeTab.value;
-          const drive = DRIVE_LIST.find((d) => d.key === provider) || DRIVE_LIST[0];
           const rawVal = manualCredential.value.trim();
           if (!rawVal || manualSubmitting.value) return;
           const cleanVal = sanitizeManualCredential(provider, rawVal);
           if (!cleanVal) {
-            ctx.ui.toast.error(INVALID_CREDENTIAL_MESSAGE);
+            ctx.ui.toast.error(localizeBackendMessage(INVALID_CREDENTIAL_MESSAGE, t));
             return;
           }
           manualSubmitting.value = true;
@@ -803,7 +1022,7 @@ function register(ctx) {
               token: cleanVal
             });
             if (!res || res.ok === false || res.error) {
-              ctx.ui.toast.error(formatCredentialImportError(res?.error));
+              ctx.ui.toast.error(localizeBackendMessage(formatCredentialImportError(res?.error), t));
               return;
             }
             if (res?.accounts) syncAccounts(res.accounts);
@@ -811,13 +1030,13 @@ function register(ctx) {
             manualCredential.value = "";
             showManual.value = false;
             clearQrPoll();
-            ctx.ui.toast.success(`${drive.label}登录成功`);
+            ctx.ui.toast.success(t("{{drive}}登录成功", { drive: driveLabel(provider) }));
             if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
               closeDialog();
               options.onLoggedIn();
             }
           } catch (err) {
-            ctx.ui.toast.error(formatCredentialImportError(err));
+            ctx.ui.toast.error(localizeBackendMessage(formatCredentialImportError(err), t));
           } finally {
             manualSubmitting.value = false;
           }
@@ -828,10 +1047,10 @@ function register(ctx) {
           try {
             const res = await ctx.plugin.invoke("logoutAccount", { provider });
             syncAccounts(res?.accounts);
-            ctx.ui.toast.success(`已退出${driveShortLabel(provider)}网盘`);
+            ctx.ui.toast.success(t("已退出{{drive}}网盘", { drive: driveShortLabel(provider) }));
             void loadQr(provider);
           } catch (err) {
-            ctx.ui.toast.error(String(err?.message || "退出失败"));
+            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "退出失败"));
           } finally {
             actionBusy.value = false;
           }
@@ -842,9 +1061,9 @@ function register(ctx) {
           try {
             const res = await ctx.plugin.invoke("refreshAccounts", {});
             syncAccounts(res?.accounts);
-            ctx.ui.toast.success("账号与会员状态已刷新");
+            ctx.ui.toast.success(t("账号与会员状态已刷新"));
           } catch (err) {
-            ctx.ui.toast.error(String(err?.message || "刷新失败"));
+            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "刷新失败"));
           } finally {
             actionBusy.value = false;
           }
@@ -871,48 +1090,56 @@ function register(ctx) {
         return () => {
           const provider = activeTab.value;
           const drive = DRIVE_LIST.find((d) => d.key === provider) || DRIVE_LIST[0];
+          const currentDriveLabel = t(drive.label);
+          const currentDriveShort = t(drive.short);
           const acc = accountsState[provider] || { loggedIn: false, nickname: "", detail: "", updatedAt: 0 };
-          const { vipBadge, extraText } = parseAccountMeta(acc.detail);
+          const localizedDetail = localizeAccountDetail(acc.detail, t);
+          const { vipBadge, extraText } = parseAccountMeta(localizedDetail);
+          const displayNickname = acc.nickname ? localizeBackendMessage(acc.nickname, t) : t("{{drive}}账号", { drive: currentDriveLabel });
           const tabItems = DRIVE_LIST.map((d) => ({
             key: d.key,
-            label: d.label
+            label: t(d.label)
           }));
           const bodyNode = acc.loggedIn ? h("div", { class: "cloud-acc-panel cloud-acc-connected" }, [
             h("div", { class: "cloud-acc-card" }, [
-              h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, drive.short.slice(0, 2)),
+              h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, currentDriveShort.slice(0, 2)),
               h("div", { class: "cloud-acc-identity" }, [
                 h("div", { class: "cloud-acc-title-row" }, [
-                  h("span", { class: "cloud-acc-name" }, acc.nickname || `${drive.label}账号`),
+                  h("span", { class: "cloud-acc-name" }, displayNickname),
                   vipBadge ? h("span", { class: "cloud-acc-vip" }, vipBadge) : null
                 ]),
                 h(
                   "div",
                   { class: "cloud-acc-sub" },
-                  extraText || `${drive.label} · 授权有效`
+                  extraText || t("{{drive}} · 授权有效", { drive: currentDriveLabel })
                 )
               ]),
-              h("span", { class: "cloud-acc-online" }, "已登录")
+              h("span", { class: "cloud-acc-online" }, t("已登录"))
             ]),
             h("div", { class: "cloud-acc-meta-list" }, [
               h("div", { class: "cloud-acc-meta-row" }, [
-                h("span", { class: "cloud-acc-meta-label" }, "所属渠道"),
-                h("span", { class: "cloud-acc-meta-val" }, drive.label)
+                h("span", { class: "cloud-acc-meta-label" }, t("所属渠道")),
+                h("span", { class: "cloud-acc-meta-val" }, currentDriveLabel)
               ]),
               h("div", { class: "cloud-acc-meta-row" }, [
-                h("span", { class: "cloud-acc-meta-label" }, "会员 / 详情"),
-                h("span", { class: "cloud-acc-meta-val" }, acc.detail || "普通账号")
+                h("span", { class: "cloud-acc-meta-label" }, t("会员 / 详情")),
+                h("span", { class: "cloud-acc-meta-val" }, localizedDetail || t("普通账号"))
               ]),
               h("div", { class: "cloud-acc-meta-row" }, [
-                h("span", { class: "cloud-acc-meta-label" }, "最近同步"),
+                h("span", { class: "cloud-acc-meta-label" }, t("最近同步")),
                 h("span", { class: "cloud-acc-meta-val" }, formatUpdatedTime(acc.updatedAt))
               ]),
               acc.totalBytes > 0 ? h("div", { class: "cloud-acc-quota-row" }, [
                 h("div", { class: "cloud-acc-meta-row" }, [
-                  h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? "空间告警" : "空间容量"),
+                  h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? t("空间告警") : t("空间容量")),
                   h(
                     "span",
                     { class: acc.lowSpace ? "cloud-acc-meta-val cloud-acc-low-space" : "cloud-acc-meta-val" },
-                    `${formatBytes(acc.usedBytes)} / ${formatBytes(acc.totalBytes)}（剩余 ${formatBytes(acc.freeBytes)}）`
+                    t("{{used}} / {{total}}（剩余 {{free}}）", {
+                      used: formatBytes(acc.usedBytes),
+                      total: formatBytes(acc.totalBytes),
+                      free: formatBytes(acc.freeBytes)
+                    })
                   )
                 ]),
                 h(UI.Progress, {
@@ -931,7 +1158,7 @@ function register(ctx) {
                   loading: actionBusy.value,
                   onClick: handleRefreshAccounts
                 },
-                () => "刷新状态"
+                () => t("刷新状态")
               ),
               h(
                 UI.Button,
@@ -941,23 +1168,33 @@ function register(ctx) {
                   loading: actionBusy.value,
                   onClick: () => handleLogout(provider)
                 },
-                () => "退出登录"
+                () => t("退出登录")
               )
             ])
           ]) : showManual.value ? h("div", { class: "cloud-acc-panel cloud-manual-panel" }, [
             h("div", { class: "cloud-manual-head" }, [
-              h("div", { class: "cloud-manual-title" }, `手动导入 ${drive.label} ${drive.credentialLabel}`),
+              h(
+                "div",
+                { class: "cloud-manual-title" },
+                t("手动导入 {{drive}} {{credential}}", {
+                  drive: currentDriveLabel,
+                  credential: drive.credentialLabel
+                })
+              ),
               h(
                 "div",
                 { class: "cloud-manual-desc" },
-                "若扫码受限，可从网页端复制有效凭证粘贴到下方，提交后自动校验并保存。"
+                t("若扫码受限，可从网页端复制有效凭证粘贴到下方，提交后自动校验并保存。")
               )
             ]),
             h("div", { class: "cloud-manual-input" }, [
               h(UI.Textarea, {
                 modelValue: manualCredential.value,
                 rows: 5,
-                placeholder: `粘贴 ${drive.label} ${drive.credentialLabel}...`,
+                placeholder: t("粘贴 {{drive}} {{credential}}...", {
+                  drive: currentDriveLabel,
+                  credential: drive.credentialLabel
+                }),
                 "onUpdate:modelValue": (v) => {
                   manualCredential.value = String(v);
                 }
@@ -974,7 +1211,7 @@ function register(ctx) {
                     if (!qrData.value) void loadQr(provider);
                   }
                 },
-                () => "返回扫码"
+                () => t("返回扫码")
               ),
               h(
                 UI.Button,
@@ -985,7 +1222,7 @@ function register(ctx) {
                   disabled: !manualCredential.value.trim(),
                   onClick: handleManualImport
                 },
-                () => "验证并登录"
+                () => t("验证并登录")
               )
             ])
           ]) : h("div", { class: "cloud-acc-panel cloud-qr-panel" }, [
@@ -993,9 +1230,9 @@ function register(ctx) {
               h("div", { class: "cloud-qr-box" }, [
                 qrLoading.value ? h(UI.Loading, { size: "medium" }) : qrData.value?.qrImageDataUri ? h("img", {
                   src: qrData.value.qrImageDataUri,
-                  alt: `${drive.label}登录二维码`,
+                  alt: t("{{drive}}登录二维码", { drive: currentDriveLabel }),
                   class: "cloud-qr-img"
-                }) : h("span", { class: "cloud-qr-empty" }, "二维码加载失败")
+                }) : h("span", { class: "cloud-qr-empty" }, t("二维码加载失败"))
               ]),
               h("div", { class: "cloud-qr-status" }, qrStatus.value || defaultQrPrompt(provider))
             ]),
@@ -1008,7 +1245,7 @@ function register(ctx) {
                   loading: qrLoading.value,
                   onClick: () => loadQr(provider)
                 },
-                () => "刷新二维码"
+                () => t("刷新二维码")
               ),
               h(
                 UI.Button,
@@ -1019,7 +1256,7 @@ function register(ctx) {
                     showManual.value = true;
                   }
                 },
-                () => `改用 ${drive.credentialLabel} 登录`
+                () => t("改用 {{credential}} 登录", { credential: drive.credentialLabel })
               )
             ])
           ]);
@@ -1037,9 +1274,8 @@ function register(ctx) {
         };
       }
     });
-    const initialDrive = DRIVE_LIST.find((d) => d.key === initialProvider);
     dialogHandle = ctx.ui.openDialog({
-      title: options.initialProvider ? `${initialDrive?.label || `${driveShortLabel(initialProvider)}网盘`}登录` : "网盘账号",
+      title: options.initialProvider ? t("{{drive}}登录", { drive: driveLabel(initialProvider) }) : t("网盘账号"),
       component: DialogContent
     });
     activeAccountDialog = dialogHandle;
@@ -1160,9 +1396,9 @@ function register(ctx) {
       return true;
     };
     for (const candTitle of [displayTitle, bucketItems?.[0]?.displayTitle, bucketItems?.[0]?.title]) {
-      const t = String(candTitle || "").trim();
-      if (!t) continue;
-      const exactKey = normalizeTitleText(t);
+      const t2 = String(candTitle || "").trim();
+      if (!t2) continue;
+      const exactKey = normalizeTitleText(t2);
       if (exactKey) {
         const hits = bucket.byExactKey.get(exactKey);
         if (hits) {
@@ -1170,7 +1406,7 @@ function register(ctx) {
           if (matched) return matched;
         }
       }
-      const tvKey = normalizeTitleText(stripSeasonLabelForMatch(t));
+      const tvKey = normalizeTitleText(stripSeasonLabelForMatch(t2));
       if (tvKey) {
         const tvHits = bucket.byTvKey.get(tvKey);
         if (tvHits) {
@@ -1426,15 +1662,16 @@ function register(ctx) {
         const resolved = resolvedPosters[key];
         const isLoading = state?.status === "loading";
         const isDone = hasReadyMediaId(item, state);
-        const title = String(resolved?.displayTitle || item.displayTitle || item.title || "未命名资源");
+        const title = String(resolved?.displayTitle || item.displayTitle || item.title || t("未命名资源"));
         const year = resolved?.year || item.year;
         const sourceCount = Number(item.sourceCount || 1);
         const subtitleParts = [];
         if (year) subtitleParts.push(String(year));
-        if (isDone) subtitleParts.push("已就绪");
-        if (sourceCount > 1) subtitleParts.push(`${sourceCount}源`);
+        if (isDone) subtitleParts.push(t("已就绪"));
+        if (sourceCount > 1) subtitleParts.push(t("{{count}}源", { count: sourceCount }));
         else if (!isDone && item.size) subtitleParts.push(String(item.size));
-        const qualityMeta = item.quality || (Array.isArray(item.tags) && item.tags.length > 0 ? String(item.tags[0]) : "") || (item.isDirectLink ? "分享链接" : "");
+        const rawQualityMeta = item.quality || (Array.isArray(item.tags) && item.tags.length > 0 ? String(item.tags[0]) : "");
+        const qualityMeta = rawQualityMeta ? localizeTag(rawQualityMeta, t) : item.isDirectLink ? t("分享链接") : "";
         return h(UI.PosterCard, {
           title,
           subtitle: subtitleParts.join(" · "),
@@ -1442,7 +1679,7 @@ function register(ctx) {
           badge: driveShortLabel(item.driveType),
           meta: qualityMeta,
           loading: isLoading,
-          loadingText: state?.text || "准备中…",
+          loadingText: state?.text || t("准备中…"),
           onClick: () => startItemImport(item)
         });
       };
@@ -1462,7 +1699,7 @@ function register(ctx) {
         const resolved = resolvedPosters[key];
         const isLoading = state?.status === "loading";
         const isDone = hasReadyMediaId(item, state);
-        const title = String(item.title || resolved?.displayTitle || item.displayTitle || "未命名资源");
+        const title = String(item.title || resolved?.displayTitle || item.displayTitle || t("未命名资源"));
         const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean).slice(0, 4) : [];
         const dateText = formatShortDate(item.updatedAt || item.datetime || item.date);
         const metaParts = [];
@@ -1470,7 +1707,7 @@ function register(ctx) {
         if (dateText) metaParts.push(dateText);
         if (item.sourceChannel) metaParts.push(String(item.sourceChannel));
         const progressPercent = isLoading ? Math.max(5, Math.min(99, Number(state?.progress || 15))) : 0;
-        const actionLabel = isDone ? "播放" : "转存";
+        const actionLabel = isDone ? t("播放") : t("转存");
         return h(
           "div",
           {
@@ -1490,7 +1727,7 @@ function register(ctx) {
                     {
                       type: /4K|2160P|HDR|杜比|REMUX/i.test(String(tag)) ? "info" : "default"
                     },
-                    () => String(tag)
+                    () => localizeTag(tag, t)
                   )
                 ),
                 metaParts.length > 0 ? h("span", { class: "cloud-list-meta" }, metaParts.join(" · ")) : null
@@ -1499,7 +1736,7 @@ function register(ctx) {
             h("div", { class: "cloud-list-action", onClick: (e) => e.stopPropagation() }, [
               isLoading ? h("span", { class: "cloud-progress-pill" }, [
                 h("span", { class: "cloud-progress-spinner", "aria-hidden": "true" }),
-                h("span", state?.text || `准备中 ${progressPercent}%`)
+                h("span", state?.text || t("准备中 {{percent}}%", { percent: progressPercent }))
               ]) : h(
                 UI.Button,
                 {
@@ -1525,7 +1762,7 @@ function register(ctx) {
     searchSections: [
       {
         id: "cloud-search",
-        label: "云盘片源",
+        label: t("云盘片源"),
         layout: "list",
         previewLayout: "poster-grid",
         previewItemComponent: CloudPosterItem,
@@ -1538,23 +1775,23 @@ function register(ctx) {
             key: "driveType",
             label: "",
             options: [
-              { value: "all", label: "全部" },
-              { value: "quark", label: "夸克" },
-              { value: "115", label: "115" },
-              { value: "guangya", label: "光鸭" }
+              { value: "all", label: t("全部") },
+              { value: "quark", label: t("夸克") },
+              { value: "115", label: t("115") },
+              { value: "guangya", label: t("光鸭") }
             ]
           }
         ],
         sorts: [
-          { value: "default", label: "综合推荐" },
-          { value: "latest", label: "最新发布" }
+          { value: "default", label: t("综合推荐") },
+          { value: "latest", label: t("最新发布") }
         ],
         toolbarActions: [accountToolbarAction()],
         itemKey: (item) => shareKeyOf(item),
         itemComponent: CloudListRow,
-        emptyText: "未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库",
+        emptyText: t("未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库"),
         emptyAction: {
-          label: "管理网盘账号",
+          label: t("管理网盘账号"),
           onClick: () => openAccountDialog()
         },
         async search(query) {
@@ -1568,13 +1805,22 @@ function register(ctx) {
               lastPreviewKeyword.value = keyword;
             }
           }
-          const res = await ctx.plugin.invoke("search", {
-            keyword,
-            driveType,
-            sort,
-            page: query.page,
-            cursor: query.page > 1 ? searchCursorByKey.get(cursorKey) || null : null
-          });
+          let res;
+          try {
+            res = await ctx.plugin.invoke("search", {
+              keyword,
+              driveType,
+              sort,
+              page: query.page,
+              cursor: query.page > 1 ? searchCursorByKey.get(cursorKey) || null : null
+            });
+          } catch (err) {
+            const rawMsg = String(err?.message || "");
+            if (rawMsg) {
+              throw new Error(localizeBackendMessage(rawMsg, t));
+            }
+            throw err;
+          }
           syncAccounts(res?.accounts);
           invalidatedDrives.quark = false;
           invalidatedDrives["115"] = false;
@@ -1615,14 +1861,14 @@ function register(ctx) {
             hasMore: false,
             filterOptions: {
               driveType: [
-                { value: "all", label: "全部", count: totalCount },
-                { value: "quark", label: "夸克", count: Number(counts.quark || 0) },
-                { value: "115", label: "115", count: Number(counts["115"] || 0) },
-                { value: "guangya", label: "光鸭", count: Number(counts.guangya || 0) }
+                { value: "all", label: t("全部"), count: totalCount },
+                { value: "quark", label: t("夸克"), count: Number(counts.quark || 0) },
+                { value: "115", label: t("115"), count: Number(counts["115"] || 0) },
+                { value: "guangya", label: t("光鸭"), count: Number(counts.guangya || 0) }
               ]
             },
             toolbarActions: [accountToolbarAction()],
-            notice: res?.resolvedKeyword ? `已按片名「${res.resolvedKeyword}」检索` : void 0
+            notice: res?.resolvedKeyword ? t("已按片名「{{keyword}}」检索", { keyword: res.resolvedKeyword }) : void 0
           };
         }
       }

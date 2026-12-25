@@ -4,22 +4,18 @@ import {
   formatCredentialImportError,
   sanitizeManualCredential,
 } from "./core.mjs"
+import {
+  createPluginTranslator,
+  localizeAccountDetail,
+  localizeBackendMessage,
+  localizeTag,
+} from "./i18n.mjs"
 
 const DRIVE_LIST = [
   { key: "quark", label: "夸克网盘", short: "夸克", credentialLabel: "Cookie", qrPrompt: "请使用夸克 App 扫码登录" },
   { key: "115", label: "115网盘", short: "115", credentialLabel: "Cookie", qrPrompt: "请使用 115 App 扫码登录" },
   { key: "guangya", label: "光鸭云盘", short: "光鸭", credentialLabel: "Access Token", qrPrompt: "请使用光鸭云盘 App 或微信扫码登录" },
 ]
-
-function driveShortLabel(driveType) {
-  const hit = DRIVE_LIST.find((d) => d.key === driveType)
-  return hit ? hit.short : String(driveType || "网盘")
-}
-
-function defaultQrPrompt(driveType) {
-  const hit = DRIVE_LIST.find((d) => d.key === driveType)
-  return hit?.qrPrompt || `请使用${driveShortLabel(driveType)} App 扫码登录`
-}
 
 const MAX_POSTER_ENRICH_BATCH = 6
 const RE_TMDB_POSTER_URL = new RegExp(
@@ -130,13 +126,13 @@ function jobProgressValue(job) {
   return 15
 }
 
-function summarizeStage(job) {
-  if (!job) return "准备中…"
+function summarizeStage(job, t) {
+  if (!job) return t("准备中…")
   if (typeof job.progress === "number" && Number.isFinite(job.progress) && job.progress > 0 && job.progress < 100) {
-    return `准备中 ${Math.round(job.progress)}%`
+    return t("准备中 {{percent}}%", { percent: Math.round(job.progress) })
   }
-  if (job.status === "queued") return "准备中…"
-  return "准备中 15%"
+  if (job.status === "queued") return t("准备中…")
+  return t("准备中 {{percent}}%", { percent: 15 })
 }
 
 const DEAD_LINK_ERROR_RE =
@@ -180,7 +176,25 @@ function formatShortDate(raw) {
 }
 
 export function register(ctx) {
+  const t = createPluginTranslator(ctx)
   const UI = ctx.ui.components
+
+  function driveLabel(driveType) {
+    const hit = DRIVE_LIST.find((d) => d.key === driveType)
+    return hit ? t(hit.label) : t(String(driveType || "网盘"))
+  }
+
+  function driveShortLabel(driveType) {
+    const hit = DRIVE_LIST.find((d) => d.key === driveType)
+    return hit ? t(hit.short) : t(String(driveType || "网盘"))
+  }
+
+  function defaultQrPrompt(driveType) {
+    const hit = DRIVE_LIST.find((d) => d.key === driveType)
+    if (hit?.qrPrompt) return t(hit.qrPrompt)
+    return t("请使用{{drive}} App 扫码登录", { drive: driveShortLabel(driveType) })
+  }
+
   const accountsState = reactive({
     quark: { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
     "115": { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
@@ -390,7 +404,7 @@ export function register(ctx) {
 
   function formatUpdatedTime(ts) {
     const n = Number(ts || 0)
-    if (!n) return "刚刚"
+    if (!n) return t("刚刚")
     const d = new Date(n)
     if (Number.isNaN(d.getTime())) return ""
     const pad = (v) => String(v).padStart(2, "0")
@@ -405,7 +419,9 @@ export function register(ctx) {
     return {
       get label() {
         const count = loggedInCount()
-        return count > 0 ? `账号 ${count}/${DRIVE_LIST.length}` : "登录网盘"
+        return count > 0
+          ? t("账号 {{count}}/{{total}}", { count, total: DRIVE_LIST.length })
+          : t("登录网盘")
       },
       get tone() {
         return loggedInCount() > 0 ? undefined : "primary"
@@ -435,7 +451,7 @@ export function register(ctx) {
       const key = `${provider}:${shareId}`
       cardStates[key] = {
         status: "loading",
-        text: summarizeStage(job),
+        text: summarizeStage(job, t),
         progress: jobProgressValue(job),
         runId: job.id,
       }
@@ -500,8 +516,8 @@ export function register(ctx) {
   }
 
   function shortToastTitle(rawTitle, maxChars = 8) {
-    const chars = [...String(rawTitle || "影片").trim()]
-    if (chars.length === 0) return "影片"
+    const chars = [...String(rawTitle || t("影片")).trim()]
+    if (chars.length === 0) return t("影片")
     return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : chars.join("")
   }
 
@@ -517,7 +533,9 @@ export function register(ctx) {
     return {
       nextItem,
       restFallbacks,
-      toastMsg: `片源不可用，自动切换${driveShortLabel(nextItem.driveType)}备用源…`,
+      toastMsg: t("片源不可用，自动切换{{drive}}备用源…", {
+        drive: driveShortLabel(nextItem.driveType),
+      }),
     }
   }
 
@@ -547,12 +565,12 @@ export function register(ctx) {
         }
         if (job.status === "done") {
           const mediaId = Number(job.result?.mediaId || 0)
-          const doneTitle = job.result?.title || fallbackTitle || "影片"
+          const doneTitle = job.result?.title || fallbackTitle || t("影片")
           if (mediaId > 0) {
             activePollers.delete(key)
             setGroupState({
               status: "done",
-              text: "播放",
+              text: t("播放"),
               progress: 100,
               mediaId,
             })
@@ -580,7 +598,7 @@ export function register(ctx) {
             indexWaitCount += 1
             setGroupState({
               status: "loading",
-              text: "正在索引…",
+              text: t("正在索引…"),
               progress: 96,
               runId,
             })
@@ -594,22 +612,22 @@ export function register(ctx) {
         if (job.status === "failed" || job.status === "cancelled") {
           setGroupState(null)
           activePollers.delete(key)
-          const errMsg = String(job.error || "入库失败")
+          const rawErrMsg = String(job.error || "")
           const curDrive = String(driveType || job.input?.provider || "")
           if (job.status === "failed") {
-            const fb = pickFallbackForTransferFailure(errMsg, curDrive, fallbacks)
+            const fb = pickFallbackForTransferFailure(rawErrMsg, curDrive, fallbacks)
             if (fb) {
               ctx.ui.toast.info(fb.toastMsg)
               void startItemImport(fb.nextItem, { fallbacks: fb.restFallbacks, groupKey: groupKey || key })
               return
             }
           }
-          ctx.ui.toast.error(errMsg)
+          ctx.ui.toast.error(localizeBackendMessage(rawErrMsg, t, "入库失败"))
           return
         }
         setGroupState({
           status: "loading",
-          text: summarizeStage(job),
+          text: summarizeStage(job, t),
           progress: jobProgressValue(job),
           runId,
         })
@@ -632,7 +650,7 @@ export function register(ctx) {
     const driveType = String(item?.driveType || "")
     const existingState = cardStates[key] || (groupKey !== key ? cardStates[groupKey] : null)
     const displayTitle = String(
-      resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || "该资源"
+      resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || t("该资源")
     )
 
     if (existingState?.status === "loading") return
@@ -656,7 +674,10 @@ export function register(ctx) {
     if (driveType && !accountsState[driveType]?.loggedIn) {
       openAccountDialog({
         initialProvider: driveType,
-        reason: `请先登录${driveShortLabel(driveType)}网盘，登录后将自动播放《${displayTitle}》`,
+        reason: t("请先登录{{drive}}网盘，登录后将自动播放《{{title}}》", {
+          drive: driveShortLabel(driveType),
+          title: displayTitle,
+        }),
         onLoggedIn: () => {
           void startItemImport(item, { fallbacks, groupKey })
         },
@@ -664,7 +685,7 @@ export function register(ctx) {
       return
     }
 
-    const loadingState = { status: "loading", text: "准备中…", progress: 15 }
+    const loadingState = { status: "loading", text: t("准备中…"), progress: 15 }
     cardStates[key] = loadingState
     if (groupKey !== key) cardStates[groupKey] = loadingState
     try {
@@ -678,12 +699,12 @@ export function register(ctx) {
       if (!runId) {
         delete cardStates[key]
         if (groupKey !== key) delete cardStates[groupKey]
-        ctx.ui.toast.error("未能启动播放准备任务")
+        ctx.ui.toast.error(t("未能启动播放准备任务"))
         return
       }
       const nextState = {
         status: "loading",
-        text: summarizeStage(job),
+        text: summarizeStage(job, t),
         progress: jobProgressValue(job),
         runId,
       }
@@ -698,8 +719,8 @@ export function register(ctx) {
     } catch (err) {
       delete cardStates[key]
       if (groupKey !== key) delete cardStates[groupKey]
-      const msg = String(err?.message || "入库失败")
-      if (msg.includes("请先登录") && driveType) {
+      const rawMsg = String(err?.message || "")
+      if (rawMsg.includes("请先登录") && driveType) {
         accountsState[driveType] = {
           loggedIn: false,
           accountId: "",
@@ -714,20 +735,23 @@ export function register(ctx) {
         }
         openAccountDialog({
           initialProvider: driveType,
-          reason: `请先登录${driveShortLabel(driveType)}网盘，登录后将自动播放《${displayTitle}》`,
+          reason: t("请先登录{{drive}}网盘，登录后将自动播放《{{title}}》", {
+            drive: driveShortLabel(driveType),
+            title: displayTitle,
+          }),
           onLoggedIn: () => {
             void startItemImport(item, { fallbacks, groupKey })
           },
         })
         return
       }
-      const fb = pickFallbackForTransferFailure(msg, driveType, fallbacks)
+      const fb = pickFallbackForTransferFailure(rawMsg, driveType, fallbacks)
       if (fb) {
         ctx.ui.toast.info(fb.toastMsg)
         void startItemImport(fb.nextItem, { fallbacks: fb.restFallbacks, groupKey })
         return
       }
-      ctx.ui.toast.error(msg)
+      ctx.ui.toast.error(localizeBackendMessage(rawMsg, t, "入库失败"))
     }
   }
 
@@ -777,11 +801,13 @@ export function register(ctx) {
             const res = await ctx.plugin.invoke("startQRLogin", { provider })
             if (dialogUnmounted || activeTab.value !== provider) return
             qrData.value = res
-            qrStatus.value = res.message || defaultQrPrompt(provider)
+            qrStatus.value = res.message
+              ? localizeBackendMessage(res.message, t)
+              : defaultQrPrompt(provider)
             scheduleQrPoll(res.sessionId, provider)
           } catch (err) {
             if (dialogUnmounted) return
-            qrStatus.value = String(err?.message || "获取二维码失败")
+            qrStatus.value = localizeBackendMessage(err?.message, t, "获取二维码失败")
           } finally {
             qrLoading.value = false
           }
@@ -800,7 +826,7 @@ export function register(ctx) {
                 else accountsState[provider] = { loggedIn: true, nickname: res.account?.nickname || "" }
                 qrData.value = null
                 qrStatus.value = ""
-                ctx.ui.toast.success(`${driveShortLabel(provider)}网盘登录成功`)
+                ctx.ui.toast.success(t("{{drive}}网盘登录成功", { drive: driveShortLabel(provider) }))
                 if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
                   closeDialog()
                   options.onLoggedIn()
@@ -808,16 +834,24 @@ export function register(ctx) {
                 return
               }
               if (res?.status === "expired" || res?.status === "cancelled" || res?.status === "error") {
-                qrStatus.value = res.message || "二维码已失效，请点击刷新"
+                qrStatus.value = localizeBackendMessage(
+                  res.message,
+                  t,
+                  "二维码已失效，请点击刷新"
+                )
                 return
               }
               if (res?.status !== "pending" && res?.message) {
-                qrStatus.value = res.message
+                qrStatus.value = localizeBackendMessage(res.message, t)
               }
               scheduleQrPoll(sessionId, provider, 0)
             } catch (err) {
               if (failCount + 1 >= 3) {
-                qrStatus.value = String(err?.message || "轮询扫码状态失败，请点击刷新重试")
+                qrStatus.value = localizeBackendMessage(
+                  err?.message,
+                  t,
+                  "轮询扫码状态失败，请点击刷新重试"
+                )
                 return
               }
               scheduleQrPoll(sessionId, provider, failCount + 1)
@@ -827,12 +861,11 @@ export function register(ctx) {
 
         async function handleManualImport() {
           const provider = activeTab.value
-          const drive = DRIVE_LIST.find((d) => d.key === provider) || DRIVE_LIST[0]
           const rawVal = manualCredential.value.trim()
           if (!rawVal || manualSubmitting.value) return
           const cleanVal = sanitizeManualCredential(provider, rawVal)
           if (!cleanVal) {
-            ctx.ui.toast.error(INVALID_CREDENTIAL_MESSAGE)
+            ctx.ui.toast.error(localizeBackendMessage(INVALID_CREDENTIAL_MESSAGE, t))
             return
           }
           manualSubmitting.value = true
@@ -843,7 +876,7 @@ export function register(ctx) {
               token: cleanVal,
             })
             if (!res || res.ok === false || res.error) {
-              ctx.ui.toast.error(formatCredentialImportError(res?.error))
+              ctx.ui.toast.error(localizeBackendMessage(formatCredentialImportError(res?.error), t))
               return
             }
             if (res?.accounts) syncAccounts(res.accounts)
@@ -851,13 +884,13 @@ export function register(ctx) {
             manualCredential.value = ""
             showManual.value = false
             clearQrPoll()
-            ctx.ui.toast.success(`${drive.label}登录成功`)
+            ctx.ui.toast.success(t("{{drive}}登录成功", { drive: driveLabel(provider) }))
             if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
               closeDialog()
               options.onLoggedIn()
             }
           } catch (err) {
-            ctx.ui.toast.error(formatCredentialImportError(err))
+            ctx.ui.toast.error(localizeBackendMessage(formatCredentialImportError(err), t))
           } finally {
             manualSubmitting.value = false
           }
@@ -869,10 +902,10 @@ export function register(ctx) {
           try {
             const res = await ctx.plugin.invoke("logoutAccount", { provider })
             syncAccounts(res?.accounts)
-            ctx.ui.toast.success(`已退出${driveShortLabel(provider)}网盘`)
+            ctx.ui.toast.success(t("已退出{{drive}}网盘", { drive: driveShortLabel(provider) }))
             void loadQr(provider)
           } catch (err) {
-            ctx.ui.toast.error(String(err?.message || "退出失败"))
+            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "退出失败"))
           } finally {
             actionBusy.value = false
           }
@@ -884,9 +917,9 @@ export function register(ctx) {
           try {
             const res = await ctx.plugin.invoke("refreshAccounts", {})
             syncAccounts(res?.accounts)
-            ctx.ui.toast.success("账号与会员状态已刷新")
+            ctx.ui.toast.success(t("账号与会员状态已刷新"))
           } catch (err) {
-            ctx.ui.toast.error(String(err?.message || "刷新失败"))
+            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "刷新失败"))
           } finally {
             actionBusy.value = false
           }
@@ -918,52 +951,62 @@ export function register(ctx) {
         return () => {
           const provider = activeTab.value
           const drive = DRIVE_LIST.find((d) => d.key === provider) || DRIVE_LIST[0]
+          const currentDriveLabel = t(drive.label)
+          const currentDriveShort = t(drive.short)
           const acc = accountsState[provider] || { loggedIn: false, nickname: "", detail: "", updatedAt: 0 }
-          const { vipBadge, extraText } = parseAccountMeta(acc.detail)
+          const localizedDetail = localizeAccountDetail(acc.detail, t)
+          const { vipBadge, extraText } = parseAccountMeta(localizedDetail)
+          const displayNickname = acc.nickname
+            ? localizeBackendMessage(acc.nickname, t)
+            : t("{{drive}}账号", { drive: currentDriveLabel })
 
           const tabItems = DRIVE_LIST.map((d) => ({
             key: d.key,
-            label: d.label,
+            label: t(d.label),
           }))
 
           const bodyNode = acc.loggedIn
             ? h("div", { class: "cloud-acc-panel cloud-acc-connected" }, [
                 h("div", { class: "cloud-acc-card" }, [
-                  h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, drive.short.slice(0, 2)),
+                  h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, currentDriveShort.slice(0, 2)),
                   h("div", { class: "cloud-acc-identity" }, [
                     h("div", { class: "cloud-acc-title-row" }, [
-                      h("span", { class: "cloud-acc-name" }, acc.nickname || `${drive.label}账号`),
+                      h("span", { class: "cloud-acc-name" }, displayNickname),
                       vipBadge ? h("span", { class: "cloud-acc-vip" }, vipBadge) : null,
                     ]),
                     h(
                       "div",
                       { class: "cloud-acc-sub" },
-                      extraText || `${drive.label} · 授权有效`
+                      extraText || t("{{drive}} · 授权有效", { drive: currentDriveLabel })
                     ),
                   ]),
-                  h("span", { class: "cloud-acc-online" }, "已登录"),
+                  h("span", { class: "cloud-acc-online" }, t("已登录")),
                 ]),
                 h("div", { class: "cloud-acc-meta-list" }, [
                   h("div", { class: "cloud-acc-meta-row" }, [
-                    h("span", { class: "cloud-acc-meta-label" }, "所属渠道"),
-                    h("span", { class: "cloud-acc-meta-val" }, drive.label),
+                    h("span", { class: "cloud-acc-meta-label" }, t("所属渠道")),
+                    h("span", { class: "cloud-acc-meta-val" }, currentDriveLabel),
                   ]),
                   h("div", { class: "cloud-acc-meta-row" }, [
-                    h("span", { class: "cloud-acc-meta-label" }, "会员 / 详情"),
-                    h("span", { class: "cloud-acc-meta-val" }, acc.detail || "普通账号"),
+                    h("span", { class: "cloud-acc-meta-label" }, t("会员 / 详情")),
+                    h("span", { class: "cloud-acc-meta-val" }, localizedDetail || t("普通账号")),
                   ]),
                   h("div", { class: "cloud-acc-meta-row" }, [
-                    h("span", { class: "cloud-acc-meta-label" }, "最近同步"),
+                    h("span", { class: "cloud-acc-meta-label" }, t("最近同步")),
                     h("span", { class: "cloud-acc-meta-val" }, formatUpdatedTime(acc.updatedAt)),
                   ]),
                   acc.totalBytes > 0
                     ? h("div", { class: "cloud-acc-quota-row" }, [
                         h("div", { class: "cloud-acc-meta-row" }, [
-                          h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? "空间告警" : "空间容量"),
+                          h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? t("空间告警") : t("空间容量")),
                           h(
                             "span",
                             { class: acc.lowSpace ? "cloud-acc-meta-val cloud-acc-low-space" : "cloud-acc-meta-val" },
-                            `${formatBytes(acc.usedBytes)} / ${formatBytes(acc.totalBytes)}（剩余 ${formatBytes(acc.freeBytes)}）`
+                            t("{{used}} / {{total}}（剩余 {{free}}）", {
+                              used: formatBytes(acc.usedBytes),
+                              total: formatBytes(acc.totalBytes),
+                              free: formatBytes(acc.freeBytes),
+                            })
                           ),
                         ]),
                         h(UI.Progress, {
@@ -983,7 +1026,7 @@ export function register(ctx) {
                       loading: actionBusy.value,
                       onClick: handleRefreshAccounts,
                     },
-                    () => "刷新状态"
+                    () => t("刷新状态")
                   ),
                   h(
                     UI.Button,
@@ -993,25 +1036,35 @@ export function register(ctx) {
                       loading: actionBusy.value,
                       onClick: () => handleLogout(provider),
                     },
-                    () => "退出登录"
+                    () => t("退出登录")
                   ),
                 ]),
               ])
             : showManual.value
               ? h("div", { class: "cloud-acc-panel cloud-manual-panel" }, [
                   h("div", { class: "cloud-manual-head" }, [
-                    h("div", { class: "cloud-manual-title" }, `手动导入 ${drive.label} ${drive.credentialLabel}`),
+                    h(
+                      "div",
+                      { class: "cloud-manual-title" },
+                      t("手动导入 {{drive}} {{credential}}", {
+                        drive: currentDriveLabel,
+                        credential: drive.credentialLabel,
+                      })
+                    ),
                     h(
                       "div",
                       { class: "cloud-manual-desc" },
-                      "若扫码受限，可从网页端复制有效凭证粘贴到下方，提交后自动校验并保存。"
+                      t("若扫码受限，可从网页端复制有效凭证粘贴到下方，提交后自动校验并保存。")
                     ),
                   ]),
                   h("div", { class: "cloud-manual-input" }, [
                     h(UI.Textarea, {
                       modelValue: manualCredential.value,
                       rows: 5,
-                      placeholder: `粘贴 ${drive.label} ${drive.credentialLabel}...`,
+                      placeholder: t("粘贴 {{drive}} {{credential}}...", {
+                        drive: currentDriveLabel,
+                        credential: drive.credentialLabel,
+                      }),
                       "onUpdate:modelValue": (v) => {
                         manualCredential.value = String(v)
                       },
@@ -1028,7 +1081,7 @@ export function register(ctx) {
                           if (!qrData.value) void loadQr(provider)
                         },
                       },
-                      () => "返回扫码"
+                      () => t("返回扫码")
                     ),
                     h(
                       UI.Button,
@@ -1039,7 +1092,7 @@ export function register(ctx) {
                         disabled: !manualCredential.value.trim(),
                         onClick: handleManualImport,
                       },
-                      () => "验证并登录"
+                      () => t("验证并登录")
                     ),
                   ]),
                 ])
@@ -1051,10 +1104,10 @@ export function register(ctx) {
                         : qrData.value?.qrImageDataUri
                           ? h("img", {
                               src: qrData.value.qrImageDataUri,
-                              alt: `${drive.label}登录二维码`,
+                              alt: t("{{drive}}登录二维码", { drive: currentDriveLabel }),
                               class: "cloud-qr-img",
                             })
-                          : h("span", { class: "cloud-qr-empty" }, "二维码加载失败"),
+                          : h("span", { class: "cloud-qr-empty" }, t("二维码加载失败")),
                     ]),
                     h("div", { class: "cloud-qr-status" }, qrStatus.value || defaultQrPrompt(provider)),
                   ]),
@@ -1067,7 +1120,7 @@ export function register(ctx) {
                         loading: qrLoading.value,
                         onClick: () => loadQr(provider),
                       },
-                      () => "刷新二维码"
+                      () => t("刷新二维码")
                     ),
                     h(
                       UI.Button,
@@ -1078,7 +1131,7 @@ export function register(ctx) {
                           showManual.value = true
                         },
                       },
-                      () => `改用 ${drive.credentialLabel} 登录`
+                      () => t("改用 {{credential}} 登录", { credential: drive.credentialLabel })
                     ),
                   ]),
                 ])
@@ -1098,11 +1151,10 @@ export function register(ctx) {
       },
     })
 
-    const initialDrive = DRIVE_LIST.find((d) => d.key === initialProvider)
     dialogHandle = ctx.ui.openDialog({
       title: options.initialProvider
-        ? `${initialDrive?.label || `${driveShortLabel(initialProvider)}网盘`}登录`
-        : "网盘账号",
+        ? t("{{drive}}登录", { drive: driveLabel(initialProvider) })
+        : t("网盘账号"),
       component: DialogContent,
     })
     activeAccountDialog = dialogHandle
@@ -1560,18 +1612,22 @@ export function register(ctx) {
         const isLoading = state?.status === "loading"
         const isDone = hasReadyMediaId(item, state)
 
-        const title = String(resolved?.displayTitle || item.displayTitle || item.title || "未命名资源")
+        const title = String(resolved?.displayTitle || item.displayTitle || item.title || t("未命名资源"))
         const year = resolved?.year || item.year
         const sourceCount = Number(item.sourceCount || 1)
         const subtitleParts = []
         if (year) subtitleParts.push(String(year))
-        if (isDone) subtitleParts.push("已就绪")
-        if (sourceCount > 1) subtitleParts.push(`${sourceCount}源`)
+        if (isDone) subtitleParts.push(t("已就绪"))
+        if (sourceCount > 1) subtitleParts.push(t("{{count}}源", { count: sourceCount }))
         else if (!isDone && item.size) subtitleParts.push(String(item.size))
-        const qualityMeta =
+        const rawQualityMeta =
           item.quality ||
-          (Array.isArray(item.tags) && item.tags.length > 0 ? String(item.tags[0]) : "") ||
-          (item.isDirectLink ? "分享链接" : "")
+          (Array.isArray(item.tags) && item.tags.length > 0 ? String(item.tags[0]) : "")
+        const qualityMeta = rawQualityMeta
+          ? localizeTag(rawQualityMeta, t)
+          : item.isDirectLink
+            ? t("分享链接")
+            : ""
 
         return h(UI.PosterCard, {
           title,
@@ -1580,7 +1636,7 @@ export function register(ctx) {
           badge: driveShortLabel(item.driveType),
           meta: qualityMeta,
           loading: isLoading,
-          loadingText: state?.text || "准备中…",
+          loadingText: state?.text || t("准备中…"),
           onClick: () => startItemImport(item),
         })
       }
@@ -1602,7 +1658,7 @@ export function register(ctx) {
         const isLoading = state?.status === "loading"
         const isDone = hasReadyMediaId(item, state)
 
-        const title = String(item.title || resolved?.displayTitle || item.displayTitle || "未命名资源")
+        const title = String(item.title || resolved?.displayTitle || item.displayTitle || t("未命名资源"))
         const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean).slice(0, 4) : []
         const dateText = formatShortDate(item.updatedAt || item.datetime || item.date)
         const metaParts = []
@@ -1611,7 +1667,7 @@ export function register(ctx) {
         if (item.sourceChannel) metaParts.push(String(item.sourceChannel))
 
         const progressPercent = isLoading ? Math.max(5, Math.min(99, Number(state?.progress || 15))) : 0
-        const actionLabel = isDone ? "播放" : "转存"
+        const actionLabel = isDone ? t("播放") : t("转存")
 
         return h(
           "div",
@@ -1632,7 +1688,7 @@ export function register(ctx) {
                     {
                       type: /4K|2160P|HDR|杜比|REMUX/i.test(String(tag)) ? "info" : "default",
                     },
-                    () => String(tag)
+                    () => localizeTag(tag, t)
                   )
                 ),
                 metaParts.length > 0
@@ -1644,7 +1700,7 @@ export function register(ctx) {
               isLoading
                 ? h("span", { class: "cloud-progress-pill" }, [
                     h("span", { class: "cloud-progress-spinner", "aria-hidden": "true" }),
-                    h("span", state?.text || `准备中 ${progressPercent}%`),
+                    h("span", state?.text || t("准备中 {{percent}}%", { percent: progressPercent })),
                   ])
                 : h(
                     UI.Button,
@@ -1674,7 +1730,7 @@ export function register(ctx) {
     searchSections: [
       {
         id: "cloud-search",
-        label: "云盘片源",
+        label: t("云盘片源"),
         layout: "list",
         previewLayout: "poster-grid",
         previewItemComponent: CloudPosterItem,
@@ -1687,23 +1743,23 @@ export function register(ctx) {
             key: "driveType",
             label: "",
             options: [
-              { value: "all", label: "全部" },
-              { value: "quark", label: "夸克" },
-              { value: "115", label: "115" },
-              { value: "guangya", label: "光鸭" },
+              { value: "all", label: t("全部") },
+              { value: "quark", label: t("夸克") },
+              { value: "115", label: t("115") },
+              { value: "guangya", label: t("光鸭") },
             ],
           },
         ],
         sorts: [
-          { value: "default", label: "综合推荐" },
-          { value: "latest", label: "最新发布" },
+          { value: "default", label: t("综合推荐") },
+          { value: "latest", label: t("最新发布") },
         ],
         toolbarActions: [accountToolbarAction()],
         itemKey: (item) => shareKeyOf(item),
         itemComponent: CloudListRow,
-        emptyText: "未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库",
+        emptyText: t("未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库"),
         emptyAction: {
-          label: "管理网盘账号",
+          label: t("管理网盘账号"),
           onClick: () => openAccountDialog(),
         },
         async search(query) {
@@ -1718,13 +1774,22 @@ export function register(ctx) {
             }
           }
 
-          const res = await ctx.plugin.invoke("search", {
-            keyword,
-            driveType,
-            sort,
-            page: query.page,
-            cursor: query.page > 1 ? searchCursorByKey.get(cursorKey) || null : null,
-          })
+          let res
+          try {
+            res = await ctx.plugin.invoke("search", {
+              keyword,
+              driveType,
+              sort,
+              page: query.page,
+              cursor: query.page > 1 ? searchCursorByKey.get(cursorKey) || null : null,
+            })
+          } catch (err) {
+            const rawMsg = String(err?.message || "")
+            if (rawMsg) {
+              throw new Error(localizeBackendMessage(rawMsg, t))
+            }
+            throw err
+          }
 
           syncAccounts(res?.accounts)
           invalidatedDrives.quark = false
@@ -1778,14 +1843,16 @@ export function register(ctx) {
             hasMore: false,
             filterOptions: {
               driveType: [
-                { value: "all", label: "全部", count: totalCount },
-                { value: "quark", label: "夸克", count: Number(counts.quark || 0) },
-                { value: "115", label: "115", count: Number(counts["115"] || 0) },
-                { value: "guangya", label: "光鸭", count: Number(counts.guangya || 0) },
+                { value: "all", label: t("全部"), count: totalCount },
+                { value: "quark", label: t("夸克"), count: Number(counts.quark || 0) },
+                { value: "115", label: t("115"), count: Number(counts["115"] || 0) },
+                { value: "guangya", label: t("光鸭"), count: Number(counts.guangya || 0) },
               ],
             },
             toolbarActions: [accountToolbarAction()],
-            notice: res?.resolvedKeyword ? `已按片名「${res.resolvedKeyword}」检索` : undefined,
+            notice: res?.resolvedKeyword
+              ? t("已按片名「{{keyword}}」检索", { keyword: res.resolvedKeyword })
+              : undefined,
           }
         },
       },

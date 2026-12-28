@@ -939,7 +939,7 @@ test("built dist/backend.js runs end-to-end 115 workflow in QuickJS-like sandbox
   })
   assert.equal(proxyRes.kind, "proxyStream")
   assert.equal(proxyRes.headers["User-Agent"], "lzc-player/2.0")
-  assert.equal(proxyRes.cacheTtlSec, 120)
+  assert.equal(proxyRes.cacheTtlSec, 300)
 
   // 4. getTransferJob returns job status cleanly
   const jobRes = await plugin.actions.getTransferJob({ runId: job.id })
@@ -1033,12 +1033,34 @@ test("classifyTransferVideos & dedupDuplicateVideoCopies handle collections, mix
   ])
   assert.equal(matrixNoYear.mode, "movie_collection")
 
-  const spidermanNoYear = classifyTransferVideos("蜘蛛侠", [
+  const spidermanNoYear = classifyTransferVideos("蜘蛛侠系列", [
     { fid: "sp1", filename: "蜘蛛侠1.mkv", size: 8e9, relDir: "" },
     { fid: "sp2", filename: "蜘蛛侠2.mkv", size: 8e9, relDir: "" },
     { fid: "sp3", filename: "蜘蛛侠3.mkv", size: 8e9, relDir: "" },
   ])
   assert.equal(spidermanNoYear.mode, "movie_collection")
+
+  // Safe fallback: unrecognized multi-episode TV titles (no numbers / Chinese numerals / bracketed eps)
+  // MUST stay in ONE show folder (tv) instead of exploding into one folder per episode!
+  const unnumberedTv = classifyTransferVideos("西游记", [
+    { fid: "xy1", filename: "大闹天宫.mp4", size: 9e8, relDir: "" },
+    { fid: "xy2", filename: "三打白骨精.mp4", size: 9e8, relDir: "" },
+    { fid: "xy3", filename: "女儿国奇遇.mp4", size: 9e8, relDir: "" },
+  ])
+  assert.equal(unnumberedTv.mode, "tv")
+  assert.equal(unnumberedTv.cleanedHint, "西游记")
+
+  const cnNumeralTv = classifyTransferVideos("红楼梦", [
+    { fid: "hl1", filename: "红楼梦 第一集.mp4", size: 9e8, relDir: "" },
+    { fid: "hl2", filename: "红楼梦 第十五集.mp4", size: 9e8, relDir: "" },
+  ])
+  assert.equal(cnNumeralTv.mode, "tv")
+
+  const bracketTv = classifyTransferVideos("进击的巨人", [
+    { fid: "jj1", filename: "[VCB-Studio] 进击的巨人 [01][1080p].mkv", size: 1e9, relDir: "" },
+    { fid: "jj2", filename: "[VCB-Studio] 进击的巨人 [02][1080p].mkv", size: 1e9, relDir: "" },
+  ])
+  assert.equal(bracketTv.mode, "tv")
 
   const multiDiscMovie = classifyTransferVideos("泰坦尼克号 (1997)", [
     { fid: "cd1", filename: "泰坦尼克号.CD01.mkv", size: 5e9, relDir: "" },

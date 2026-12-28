@@ -44,6 +44,19 @@ function sanitizeManualCredential(provider, raw) {
   if (!cleaned) return "";
   if (provider === "guangya") {
     cleaned = cleaned.replace(/^authorization\s*:\s*/i, "").replace(/^bearer\s+/i, "").trim();
+    if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(cleaned);
+        const at = String(parsed?.accessToken || parsed?.access_token || "").trim();
+        const rt = String(parsed?.refreshToken || parsed?.refresh_token || "").trim();
+        if (at && /^[\x21-\x7e]{6,}$/.test(at) || rt && /^[\x21-\x7e]{6,}$/.test(rt)) {
+          return cleaned;
+        }
+      } catch {
+        return "";
+      }
+      return "";
+    }
     if (!cleaned || !/^[\x21-\x7e]{6,}$/.test(cleaned)) {
       return "";
     }
@@ -73,7 +86,172 @@ function formatCredentialImportError(err) {
   }
   return INVALID_CREDENTIAL_MESSAGE;
 }
+function utf8CharBytes(codePoint) {
+  if (codePoint <= 127) return 1;
+  if (codePoint <= 2047) return 2;
+  if (codePoint <= 65535) return 3;
+  return 4;
+}
+function truncateUtf8Bytes(str, maxBytes) {
+  const text = String(str || "");
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (limit === 0 || !text) return "";
+  let used = 0;
+  let out = "";
+  for (const ch of text) {
+    const bytes = utf8CharBytes(ch.codePointAt(0));
+    if (used + bytes > limit) break;
+    out += ch;
+    used += bytes;
+  }
+  return out;
+}
+function sanitizePathSegment(name, maxBytes = 100) {
+  const cleaned = String(name || "").replace(/[\\/:*?"<>|\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+/, "");
+  return truncateUtf8Bytes(cleaned, maxBytes).trim();
+}
+var RE_TRAILING_YEAR = /[\s._-]+(?:19|20)\d{2}\s*$/;
+var RE_ATTACHED_YEAR = /([\u4e00-\u9fff])((?:19[2-9]\d|20[0-3]\d))$/;
+var RE_BRACKET_CONTENT = /[\[【]([^\]】]+)[\]】]/g;
+var RE_BRACKET_NOISE = /^(?:\d{4}|\d+(?:\.\d+)?\s*[GMK]B?|(?:4K|2160P|1080P|720P|UHD|FHD|REMUX|HDR\d*\+?|DV|原盘|蓝光|高码|纯净版|未删减|国内电影|欧美电影|日韩电影|国语|粤语|国英|国粤|双语|多音轨|外挂|内封|中字|字幕|全\d+集).*)$/i;
+var RE_SEASON_SUFFIX = /(?:\s*第\s*[一二三四五六七八九十两\d]+\s*[季期部].*|\s*Season\s*\d+.*|\s*[一二三四五六七八九十两\d]*季合集.*|\s*全\s*[一二三四五六七八九十两\d]+\s*季.*|\s*\d+\s*部合集.*|\s*真人版.*|\s*合集.*)$/i;
+function extractBestYear(raw) {
+  const text = String(raw || "");
+  let best = 0;
+  for (const m of text.matchAll(/[(\[（【]\s*((?:19|20)\d{2})(?:\D[^)\]）】]*)?[)\]）】]/g)) {
+    const y = Number(m[1]);
+    if (y >= 1920 && y <= 2035) best = y;
+  }
+  if (best > 0) return best;
+  for (const m of text.matchAll(/[(\[（【\s.]?((?:19|20)\d{2})[)\]）】\s.]?/g)) {
+    const y = Number(m[1]);
+    if (y >= 1920 && y <= 2035) best = y;
+  }
+  return best;
+}
+var SYNOPSIS_CUT_RE = /(?:\s+简介(?:\s*[:：])?.*$|简介\s*[:：].*$|(?:剧情|内容)?(?:简介|介绍)\s*[:：].*$|\s+(?:剧情简介|内容简介|剧情介绍|内容介绍|故事梗概).*$)/s;
+function collapseCjkDots(str) {
+  let s = String(str || "");
+  for (let i = 0; i < 6; i++) {
+    const next = s.replace(/([\u4e00-\u9fff])\.+([\u4e00-\u9fff\d：:])/g, "$1$2");
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+var CIRCLED_NUM_MAP = {
+  "①": "1",
+  "②": "2",
+  "③": "3",
+  "④": "4",
+  "⑤": "5",
+  "⑥": "6",
+  "⑦": "7",
+  "⑧": "8",
+  "⑨": "9",
+  "⑩": "10",
+  "⑪": "11",
+  "⑫": "12",
+  "⑬": "13",
+  "⑭": "14",
+  "⑮": "15",
+  "⑯": "16",
+  "⑰": "17",
+  "⑱": "18",
+  "⑲": "19",
+  "⑳": "20"
+};
+var ROMAN_UNICODE_MAP = {
+  "Ⅰ": "1",
+  "Ⅱ": "2",
+  "Ⅲ": "3",
+  "Ⅳ": "4",
+  "Ⅴ": "5",
+  "Ⅵ": "6",
+  "Ⅶ": "7",
+  "Ⅷ": "8",
+  "Ⅸ": "9",
+  "Ⅹ": "10",
+  "Ⅺ": "11",
+  "Ⅻ": "12"
+};
+function normalizeTitleSymbols(raw) {
+  return String(raw || "").replace(/[①-⑳]/g, (ch) => ` ${CIRCLED_NUM_MAP[ch] || ch} `).replace(/[Ⅰ-Ⅻ]/g, (ch) => ` ${ROMAN_UNICODE_MAP[ch] || ch} `).replace(
+    /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g,
+    (ch) => String.fromCharCode(ch.charCodeAt(0) - 65248)
+  );
+}
+function cleanMediaTitle(raw) {
+  if (!String(raw || "").trim()) return { title: "", year: 0 };
+  const normalizedRaw = normalizeTitleSymbols(raw);
+  const noUrl = normalizedRaw.replace(/https?:\/\/\S+/g, " ");
+  const withoutSynopsis = noUrl.replace(SYNOPSIS_CUT_RE, " ");
+  const year = extractBestYear(withoutSynopsis) || extractBestYear(noUrl);
+  let bracketTitle = "";
+  for (const bm of withoutSynopsis.matchAll(RE_BRACKET_CONTENT)) {
+    const cand = String(bm[1] || "").trim();
+    if (cand && !RE_BRACKET_NOISE.test(cand)) {
+      bracketTitle = cand;
+      break;
+    }
+  }
+  let s = withoutSynopsis.replace(/[\u{10000}-\u{10FFFF}\u2600-\u27BF\uFE0F\u200D]/gu, " ").replace(/\([^)]*\)|（[^）]*）|\[.*?\]|【.*?】/g, " ").trim().replace(/^(?:\d+\s*_\s*|\d{5,}\s*[-._]\s*)/, "").replace(/^(?:(?:豆瓣\s*)?(?:TOP|NO\.?)\s*\d+\s*[-._、\s]*|\d{1,3}\s*[.、]\s*)/i, "").replace(/^[A-Za-z]\s*[丨|｜]\s*/, "").replace(/^[A-Za-z]\s+(?=[\u4e00-\u9fff])/, "").replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|分享)\s*[:：丨|｜\-]\s*/i, "").replace(/^(?:(?:资源|影片|影视|电影|剧集|动漫|动画|综艺|节目)?(?:名称|片名|标题|资源名|剧名)|电影|剧集|电视剧|动漫|动画|综艺|纪录片|4K电影|4K剧集|夸克|115|光鸭|资源|分享)\s*[:：丨|｜\-]\s*/i, "");
+  const bookGuillemet = /^[\u4e00-\u9fff]{2,6}《([^》]{2,40})》/.exec(s);
+  if (bookGuillemet?.[1]) {
+    s = bookGuillemet[1].trim();
+  } else {
+    const leadGuillemet = /^《([^》]{2,40})》(?:\s*(?:19|20)\d{2}\b.*)?$/.exec(s);
+    if (leadGuillemet?.[1]) s = leadGuillemet[1].trim();
+  }
+  s = s.replace(/(?:\b(?:4K|2160P|1080P|720P|UHD|FHD|REMUX|BLURAY|BLU-RAY|WEB-DL|WEBRIP|HDTV|HDR10\+?|HDR|DV|DOVI|DOLBY\s*VISION|HEVC|H\.?265|H\.?264|X265|X264|AAC|ATMOS|TRUEHD|DTS-HD|60FPS|120FPS|S\d{1,2}E\d{1,4}|BD\d+P)\b.*$|(?:杜比视界|杜比全景声|高码率|高码|高帧率|内封.*|外挂.*|国粤.*|简繁.*|中英.*|双语.*|特效字幕.*|特效修复.*|中字.*|更新至\s*\d+\s*[集话期].*|更至\s*\d+.*|全\s*\d+\s*[集话季期].*|第\s*\d+\s*[-~至]\s*\d+\s*[集话].*|完结.*|未删减.*|导演剪辑版.*|加长版.*|正序版.*|重映版.*|原盘.*|蓝光.*|剧场版.*|劇場版.*|豆瓣\s*\d+(?:\.\d+)?.*|·\s*(?:链接[:：]?)?(?:夸克|115|光鸭|网盘).*)$)/i, "").replace(RE_SEASON_SUFFIX, "");
+  const slashIdx = s.indexOf("/");
+  if (slashIdx > 0) {
+    const left = s.slice(0, slashIdx).trim();
+    if ([...left].length >= 2) s = left;
+  }
+  s = collapseCjkDots(s);
+  s = s.replace(/[._]+/g, " ").replace(RE_TRAILING_YEAR, "").replace(RE_ATTACHED_YEAR, "$1").replace(/\s+/g, " ").replace(/^[ #\-_·.|丨｜/\\:：《》「」『』【】\[\]]+|[ #\-_·.|丨｜/\\:：《》「」『』【】\[\]]+$/g, "").trim();
+  if (!s && bracketTitle) {
+    s = collapseCjkDots(bracketTitle).replace(/^[ #\-_·.|丨｜/\\:：《》「」『』【】\[\]]+|[ #\-_·.|丨｜/\\:：《》「」『』【】\[\]]+$/g, "").trim();
+  }
+  if (!s) {
+    s = sanitizePathSegment(withoutSynopsis, 100) || sanitizePathSegment(noUrl, 100);
+  }
+  return { title: s, year };
+}
 var QUOTA_MIN_TRANSFER_FREE_BYTES = 512 * 1024 * 1024;
+function hasCJKChar(s) {
+  return /[\u4e00-\u9fff]/.test(String(s || ""));
+}
+var RE_OBFUSCATED_CJK_SYMBOL = /[\u4e00-\u9fff][@*#$%^&+=~\\/|·•\-_]+[\u4e00-\u9fffA-Za-z]/;
+var RE_OBFUSCATED_CJK_PINYIN_SANDWICH = /[\u4e00-\u9fff][A-Za-z][\u4e00-\u9fff]/;
+var RE_OBFUSCATED_CJK_TRAILING_PINYIN = /^[\u4e00-\u9fff]{1,6}(?:[-_@*#·•]?[A-Za-z][-_@*#·•]?[\u4e00-\u9fff]?){2,}$/;
+function isObfuscatedCjkTitle(raw) {
+  const s = String(raw || "").trim();
+  if (!s || !hasCJKChar(s)) return false;
+  return RE_OBFUSCATED_CJK_SYMBOL.test(s) || RE_OBFUSCATED_CJK_PINYIN_SANDWICH.test(s) || RE_OBFUSCATED_CJK_TRAILING_PINYIN.test(s);
+}
+function isOrderedSubsequence(sub, full) {
+  if (!sub || !full || sub.length > full.length) return false;
+  let i = 0;
+  for (let j = 0; j < full.length && i < sub.length; j++) {
+    if (sub[i] === full[j]) i += 1;
+  }
+  return i === sub.length;
+}
+function isObfuscatedVariantOf(candidateRaw, canonicalRaw) {
+  const candClean = cleanMediaTitle(candidateRaw).title || String(candidateRaw || "").trim();
+  const canonClean = cleanMediaTitle(canonicalRaw).title || String(canonicalRaw || "").trim();
+  if (!candClean || !canonClean || candClean === canonClean) return false;
+  if (!isObfuscatedCjkTitle(candClean) || isObfuscatedCjkTitle(canonClean)) return false;
+  const candCjk = candClean.replace(/[^\u4e00-\u9fff]/g, "");
+  const canonCjk = canonClean.replace(/[^\u4e00-\u9fff]/g, "");
+  if (candCjk.length < 2 || canonCjk.length < 2) return false;
+  if (!isOrderedSubsequence(candCjk, canonCjk)) return false;
+  const coverage = candCjk.length / canonCjk.length;
+  const missing = canonCjk.length - candCjk.length;
+  return coverage >= 0.5 && missing <= Math.max(2, Math.floor(canonCjk.length / 2));
+}
 
 // src/i18n.mjs
 var CLOUD_EN_TRANSLATIONS = {
@@ -99,6 +277,10 @@ var CLOUD_EN_TRANSLATIONS = {
   综合推荐: "Recommended",
   最新发布: "Latest",
   "账号 {{count}}/{{total}}": "Accounts {{count}}/{{total}}",
+  不支持直连: "Unsupported",
+  "{{warning}}，请选择其他 MP4 / MKV 片源": "{{warning}}. Please choose another MP4 / MKV source",
+  "ISO原盘镜像（不支持直连播放）": "ISO Image (unsupported)",
+  "压缩包资源（不支持直连播放）": "Archive (unsupported)",
   登录网盘: "Sign in",
   "未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库": "No cloud drive sources found. You can also paste a Quark, 115, or Guangya share link directly.",
   管理网盘账号: "Manage Accounts",
@@ -1132,6 +1314,12 @@ function register(ctx) {
     const displayTitle = String(
       resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || t("该资源")
     );
+    if (item?.warning) {
+      ctx.ui.toast.error(
+        t("{{warning}}，请选择其他 MP4 / MKV 片源", { warning: localizeTag(item.warning, t) })
+      );
+      return;
+    }
     if (existingState?.status === "loading") return;
     const driveInvalidated = Boolean(driveType && invalidatedDrives[driveType]);
     const doneMediaId = driveInvalidated ? 0 : Number(existingState?.mediaId || item?.mediaId || item?.transferred?.mediaId || 0);
@@ -2227,16 +2415,35 @@ function register(ctx) {
   function groupPreviewItems(rawItems) {
     if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
     const rawToCanonicalKey = /* @__PURE__ */ new Map();
+    const cleanTitlesForBridge = [];
+    const seenBridgeTitles = /* @__PURE__ */ new Set();
     const itemMetaList = rawItems.map((item) => {
       const sKey = shareKeyOf(item);
       const resolved = resolvedPosters[sKey];
+      const rawDisplay = String(item?.displayTitle || item?.cleanTitle || item?.title || "").trim();
       const rawKey = rawTitleKeyOf(item);
-      const resolvedKey = resolved?.displayTitle ? normalizeTitleText(resolved.displayTitle) : "";
+      const resolvedTitle = String(resolved?.displayTitle || "").trim();
+      const resolvedKey = resolvedTitle ? normalizeTitleText(resolvedTitle) : "";
       if (resolvedKey && rawKey && resolvedKey !== rawKey && !rawToCanonicalKey.has(rawKey)) {
         rawToCanonicalKey.set(rawKey, resolvedKey);
       }
-      return { item, rawKey, resolvedKey };
+      for (const candTitle of [resolvedTitle, rawDisplay]) {
+        if (!candTitle || isObfuscatedCjkTitle(candTitle)) continue;
+        const ck = normalizeTitleText(candTitle);
+        if (ck && !seenBridgeTitles.has(ck)) {
+          seenBridgeTitles.add(ck);
+          cleanTitlesForBridge.push({ title: candTitle, key: ck });
+        }
+      }
+      return { item, rawDisplay, rawKey, resolvedKey };
     });
+    for (const meta of itemMetaList) {
+      if (meta.resolvedKey || !meta.rawDisplay || !isObfuscatedCjkTitle(meta.rawDisplay)) continue;
+      const peer = cleanTitlesForBridge.find((c) => isObfuscatedVariantOf(meta.rawDisplay, c.title));
+      if (peer && peer.key && peer.key !== meta.rawKey) {
+        rawToCanonicalKey.set(meta.rawKey, peer.key);
+      }
+    }
     const titleGroups = /* @__PURE__ */ new Map();
     for (const { item, rawKey, resolvedKey } of itemMetaList) {
       const tKey = resolvedKey || rawToCanonicalKey.get(rawKey) || rawKey;
@@ -2433,7 +2640,11 @@ function register(ctx) {
         return h(
           "div",
           {
-            class: ["cloud-list-row", isLoading ? "is-loading" : "", isDone ? "is-done" : ""],
+            class: [
+              "cloud-list-row",
+              isLoading ? "is-loading" : "",
+              isDone ? "is-done" : ""
+            ],
             onClick: () => startItemImport(item)
           },
           [

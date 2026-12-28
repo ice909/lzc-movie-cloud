@@ -25,6 +25,10 @@ export const CLOUD_EN_TRANSLATIONS = {
   综合推荐: "Recommended",
   最新发布: "Latest",
   "账号 {{count}}/{{total}}": "Accounts {{count}}/{{total}}",
+  不支持直连: "Unsupported",
+  "{{warning}}，请选择其他 MP4 / MKV 片源": "{{warning}}. Please choose another MP4 / MKV source",
+  "ISO原盘镜像（不支持直连播放）": "ISO Image (unsupported)",
+  "压缩包资源（不支持直连播放）": "Archive (unsupported)",
   登录网盘: "Sign in",
   "未搜到相关网盘片源，也可直接粘贴夸克/115/光鸭分享链接入库":
     "No cloud drive sources found. You can also paste a Quark, 115, or Guangya share link directly.",

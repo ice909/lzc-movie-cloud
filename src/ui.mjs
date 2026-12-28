@@ -2,6 +2,8 @@ import { defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import {
   INVALID_CREDENTIAL_MESSAGE,
   formatCredentialImportError,
+  isObfuscatedCjkTitle,
+  isObfuscatedVariantOf,
   sanitizeManualCredential,
 } from "./core.mjs"
 import {
@@ -905,6 +907,13 @@ export function register(ctx) {
     const displayTitle = String(
       resolvedPosters[key]?.displayTitle || item?.displayTitle || item?.title || t("该资源")
     )
+
+    if (item?.warning) {
+      ctx.ui.toast.error(
+        t("{{warning}}，请选择其他 MP4 / MKV 片源", { warning: localizeTag(item.warning, t) })
+      )
+      return
+    }
 
     if (existingState?.status === "loading") return
 
@@ -2142,19 +2151,40 @@ export function register(ctx) {
   function groupPreviewItems(rawItems) {
     if (!Array.isArray(rawItems) || rawItems.length === 0) return []
 
-    // Bridge raw title keys to TMDB-resolved canonical title keys so sibling drives
-    // stay in the same title group even if only one drive's share was scraped.
+    // Bridge raw title keys to TMDB-resolved canonical title keys (and bridge obfuscated CJK
+    // titles like "云@边有G小卖部" to clean peer titles like "云边有个小卖部") so sibling drives
+    // share the same poster, year, and canonical display title.
     const rawToCanonicalKey = new Map()
+    const cleanTitlesForBridge = []
+    const seenBridgeTitles = new Set()
     const itemMetaList = rawItems.map((item) => {
       const sKey = shareKeyOf(item)
       const resolved = resolvedPosters[sKey]
+      const rawDisplay = String(item?.displayTitle || item?.cleanTitle || item?.title || "").trim()
       const rawKey = rawTitleKeyOf(item)
-      const resolvedKey = resolved?.displayTitle ? normalizeTitleText(resolved.displayTitle) : ""
+      const resolvedTitle = String(resolved?.displayTitle || "").trim()
+      const resolvedKey = resolvedTitle ? normalizeTitleText(resolvedTitle) : ""
       if (resolvedKey && rawKey && resolvedKey !== rawKey && !rawToCanonicalKey.has(rawKey)) {
         rawToCanonicalKey.set(rawKey, resolvedKey)
       }
-      return { item, rawKey, resolvedKey }
+      for (const candTitle of [resolvedTitle, rawDisplay]) {
+        if (!candTitle || isObfuscatedCjkTitle(candTitle)) continue
+        const ck = normalizeTitleText(candTitle)
+        if (ck && !seenBridgeTitles.has(ck)) {
+          seenBridgeTitles.add(ck)
+          cleanTitlesForBridge.push({ title: candTitle, key: ck })
+        }
+      }
+      return { item, rawDisplay, rawKey, resolvedKey }
     })
+
+    for (const meta of itemMetaList) {
+      if (meta.resolvedKey || !meta.rawDisplay || !isObfuscatedCjkTitle(meta.rawDisplay)) continue
+      const peer = cleanTitlesForBridge.find((c) => isObfuscatedVariantOf(meta.rawDisplay, c.title))
+      if (peer && peer.key && peer.key !== meta.rawKey) {
+        rawToCanonicalKey.set(meta.rawKey, peer.key)
+      }
+    }
 
     const titleGroups = new Map()
     for (const { item, rawKey, resolvedKey } of itemMetaList) {
@@ -2388,7 +2418,11 @@ export function register(ctx) {
         return h(
           "div",
           {
-            class: ["cloud-list-row", isLoading ? "is-loading" : "", isDone ? "is-done" : ""],
+            class: [
+              "cloud-list-row",
+              isLoading ? "is-loading" : "",
+              isDone ? "is-done" : "",
+            ],
             onClick: () => startItemImport(item),
           },
           [

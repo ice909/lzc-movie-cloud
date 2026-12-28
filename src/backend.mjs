@@ -7,6 +7,7 @@ import {
   canonicalShareKey,
   classifyTransferVideos,
   cleanMediaTitle,
+  deobfuscateCjkText,
   extractMovieIdentityForVideo,
   extractSeasonEpisodeClassified,
   extractSeasonFromText,
@@ -15,6 +16,8 @@ import {
   filterVideoFiles,
   formatCredentialImportError,
   isBonusOrAdFile,
+  isObfuscatedCjkTitle,
+  isObfuscatedVariantOf,
   isSupportedProvider,
   isVideoFilename,
   naturalCompare,
@@ -868,11 +871,22 @@ function normalizeMatchTitle(s) {
     .toLowerCase()
 }
 
-function isExactTitleCandidate(c, normQuery) {
+function isExactTitleCandidate(c, normQuery, rawQuery = "") {
   if (!normQuery) return false
-  const t = normalizeMatchTitle(c?.Title || c?.title || "")
-  const ot = normalizeMatchTitle(c?.OriginalTitle || c?.originalTitle || "")
-  return (t && t === normQuery) || (ot && ot === normQuery)
+  const rawTitle = String(c?.Title || c?.title || "")
+  const rawOrig = String(c?.OriginalTitle || c?.originalTitle || "")
+  const t = normalizeMatchTitle(rawTitle)
+  const ot = normalizeMatchTitle(rawOrig)
+  if ((t && t === normQuery) || (ot && ot === normQuery)) return true
+  const altList = Array.isArray(c?.AltTitles) ? c.AltTitles : Array.isArray(c?.altTitles) ? c.altTitles : []
+  for (const alt of altList) {
+    const na = normalizeMatchTitle(alt)
+    if (na && na === normQuery) return true
+  }
+  if (rawQuery && isObfuscatedCjkTitle(rawQuery) && rawTitle && isObfuscatedVariantOf(rawQuery, rawTitle)) {
+    return true
+  }
+  return false
 }
 
 function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") {
@@ -885,10 +899,11 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") 
   })
   if (filtered.length === 0) return null
   const normQuery = normalizeMatchTitle(queryTitle)
+  const obfRef = isObfuscatedCjkTitle(rawTitle) ? rawTitle : queryTitle
   if (wantYear > 0) {
     if (normQuery) {
       const exactTitleAndYear = filtered.find(
-        (c) => candidateYear(c) === wantYear && isExactTitleCandidate(c, normQuery)
+        (c) => candidateYear(c) === wantYear && isExactTitleCandidate(c, normQuery, obfRef)
       )
       if (exactTitleAndYear) return exactTitleAndYear
     }
@@ -897,7 +912,7 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") 
     if (normQuery) {
       const exactTitleNearYear = filtered.find((c) => {
         const y = candidateYear(c)
-        return y > 0 && Math.abs(y - wantYear) <= 1 && isExactTitleCandidate(c, normQuery)
+        return y > 0 && Math.abs(y - wantYear) <= 1 && isExactTitleCandidate(c, normQuery, obfRef)
       })
       if (exactTitleNearYear) return exactTitleNearYear
     }
@@ -908,7 +923,7 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") 
     if (near) return near
   }
   if (normQuery) {
-    const exactTitle = filtered.find((c) => isExactTitleCandidate(c, normQuery))
+    const exactTitle = filtered.find((c) => isExactTitleCandidate(c, normQuery, obfRef))
     if (exactTitle) return exactTitle
   }
   return filtered[0]
@@ -928,6 +943,9 @@ function resolveTmdbMetadata({ rawTitle, year = 0, kind = "movie", fallbackTitle
   const hasLaterSeason = kind === "tv" && (extractSeasonFromText(rawTitle) >= 2 || (seasonStripped && seasonStripped !== baseTitle))
   if (kind === "tv" && seasonStripped && seasonStripped !== baseTitle) addQuery(seasonStripped)
   addQuery(baseTitle)
+  if (isObfuscatedCjkTitle(baseTitle)) {
+    addQuery(deobfuscateCjkText(baseTitle))
+  }
   if (seasonStripped) {
     const fields = seasonStripped.split(/\s+/).filter(Boolean)
     if (fields.length >= 2 && containsHan(fields[0]) && !containsHan(fields[1])) addQuery(fields[0])
@@ -1439,6 +1457,9 @@ function extractPosterQueryVariants(rawTitle, fallbackTitle = "") {
     if (s && s.length >= 2 && !variants.includes(s)) variants.push(s)
   }
   push(base)
+  if (isObfuscatedCjkTitle(base)) {
+    push(deobfuscateCjkText(base))
+  }
   // Handle bilingual "中文名 English/Japanese/Korean Title" patterns.
   const bilingualLead = /^([\u4e00-\u9fff0-9：:·\-]+)\s+[A-Za-z\u3040-\u30ff\uac00-\ud7af]/.exec(base)
   if (bilingualLead?.[1]) {
@@ -1508,7 +1529,11 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
             resolvedTmdbId = Number(best.ID || best.tmdbId || 0) || 0
             const candidateTitle = String(best.Title || best.title || "")
             if (candidateTitle) {
-              if (!primaryHasHan || normalizeMatchTitle(candidateTitle) === normPrimary) {
+              if (
+                !primaryHasHan ||
+                normalizeMatchTitle(candidateTitle) === normPrimary ||
+                isObfuscatedVariantOf(primaryTitle, candidateTitle)
+              ) {
                 displayTitle = candidateTitle
               }
             }
@@ -2036,14 +2061,32 @@ function resolveSearchTargetMetadata(keyword) {
   const years = new Set(matched.map((c) => candidateYear(c)).filter((y) => y > 0))
   const bestKind = String(best.Kind || best.mediaType || "").toLowerCase()
   const bestYear = candidateYear(best) || wantYear
+  const bestPoster = String(best.PosterURL || best.posterUrl || best.poster || "").trim()
+  const bestTmdbId = Number(best.ID || best.tmdbId || 0) || 0
   const meta = {
     title: String(best.Title || best.title || queryTitle).trim(),
     originalTitle: String(best.OriginalTitle || best.originalTitle || "").trim(),
     altTitles: Array.isArray(best.AltTitles) ? best.AltTitles.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 6) : [],
     mediaType: bestKind === "movie" || bestKind === "tv" ? bestKind : "",
     year: bestYear,
+    poster: bestPoster,
+    tmdbId: bestTmdbId,
     strictType: kinds.size === 1,
     strictYear: wantYear > 0 || years.size <= 1,
+  }
+  if (bestPoster && meta.title) {
+    const posterPayload = {
+      poster: bestPoster,
+      displayTitle: meta.title,
+      year: bestYear,
+      tmdbId: bestTmdbId,
+    }
+    if (bestYear > 0) writeCacheJson(posterCacheKey(meta.title, bestYear), posterPayload, POSTER_CACHE_TTL_SEC)
+    writeCacheJson(posterCacheKey(meta.title, 0), posterPayload, POSTER_CACHE_TTL_SEC)
+    if (queryTitle && queryTitle.toLowerCase() !== meta.title.toLowerCase()) {
+      writeCacheJson(posterCacheKey(queryTitle, bestYear), posterPayload, POSTER_CACHE_TTL_SEC)
+      writeCacheJson(posterCacheKey(queryTitle, 0), posterPayload, POSTER_CACHE_TTL_SEC)
+    }
   }
   writeCacheJson(cacheKey, { found: true, meta }, 21600)
   return meta
@@ -2622,10 +2665,11 @@ export default {
         }
         const sk = canonicalShareKey(directShare.provider, directShare.shareId)
         const existing = sk ? transferredByShareKey.get(sk) : null
+        const directTitle = existing?.title || directShare.title || `${providerLabel(directShare.provider)}分享链接`
         const directItem = {
           shareKey: sk || `${directShare.provider}:${directShare.shareId}`,
-          title: existing?.title || `${providerLabel(directShare.provider)}分享链接`,
-          displayTitle: existing?.title || `${providerLabel(directShare.provider)}分享链接`,
+          title: directTitle,
+          displayTitle: directTitle,
           link: directShare.rawUrl,
           password: directShare.password || "",
           driveType: directShare.provider,
@@ -2638,7 +2682,7 @@ export default {
             ? { id: existing.id, title: existing.title, mediaId: Number(existing.mediaId || 0) }
             : null,
         }
-        const items = enrichItemsWithPosters([directItem], existing?.title || "")
+        const items = enrichItemsWithPosters([directItem], existing?.title || directShare.title || "")
         return {
           items,
           ...(importedMedia !== undefined ? { importedMedia } : {}),
@@ -2659,7 +2703,7 @@ export default {
       const effectiveKeyword = resolveExternalSearchKeyword(rawKeyword)
       const resolvedMedia = page <= 1 ? resolveSearchTargetMetadata(effectiveKeyword) : null
       const settingsRev = Number(host?.context?.settingsRevision || 1)
-      const searchCacheKey = `cloud:search:v6:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`
+      const searchCacheKey = `cloud:search:v7:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`
       let baseResult = readCacheJson(searchCacheKey)
       if (!baseResult || !Array.isArray(baseResult.items)) {
         const fresh = await searchCloudResources({
@@ -2693,7 +2737,7 @@ export default {
       }
 
       const aliveItems = baseResult.items.filter(
-        (it) => it && it.shareKey && !isShareDeadLink(it.driveType, it.shareId)
+        (it) => it && it.shareKey && !it.warning && !isShareDeadLink(it.driveType, it.shareId)
       )
       const driveCounts = { all: aliveItems.length, quark: 0, "115": 0, guangya: 0 }
       for (const hit of aliveItems) {
@@ -3196,7 +3240,7 @@ export default {
 
       const settings = normalizeSettings(host.settings.all())
       if (provider === "quark" || settings.preferProxyStream) {
-        return { kind: "proxyStream", url: streamInfo.url, headers: streamInfo.headers, cacheTtlSec: 120 }
+        return { kind: "proxyStream", url: streamInfo.url, headers: streamInfo.headers, cacheTtlSec: 300 }
       }
       return { kind: "redirect", url: streamInfo.url }
     },
@@ -3267,6 +3311,7 @@ async function executeProviderShareTransferAndList({
   let shareTitle = String(title || resumeShareTitle || "")
   let videos = Array.isArray(preloadedVideos) ? preloadedVideos : []
   let targetDirWasEmpty = false
+  let quarkTaskDone = true
 
   if (!targetDirId) {
     report(10, `正在转存到${providerLabel(provider)}...`, {
@@ -3277,6 +3322,7 @@ async function executeProviderShareTransferAndList({
     let transferRes
     try {
       if (provider === "quark") {
+        const prevQuarkCookie = account.cookie
         transferRes = await transferQuarkShare(account, {
           shareId,
           password,
@@ -3285,8 +3331,18 @@ async function executeProviderShareTransferAndList({
         })
         targetDirId = String(transferRes.targetDirFid || "")
         targetDirWasEmpty = Boolean(transferRes.targetDirWasEmpty)
+        quarkTaskDone = transferRes.taskDone !== false
+        const quarkPatch = {}
+        if (account.cookie && account.cookie !== prevQuarkCookie) {
+          quarkPatch.cookie = account.cookie
+          quarkPatch.updatedAt = Date.now()
+        }
         if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
-          patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName })
+          quarkPatch.transferRootFid = transferRes.rootFid
+          quarkPatch.transferRootName = transferRes.rootDirName
+        }
+        if (Object.keys(quarkPatch).length > 0) {
+          patchAccount("quark", quarkPatch)
         }
       } else if (provider === "115") {
         transferRes = await transferPan115Share(account, {
@@ -3338,15 +3394,24 @@ async function executeProviderShareTransferAndList({
   if (videos.length === 0) {
     if (typeof host.sleep === "function") host.sleep(provider === "115" ? 600 : 300)
     if (provider === "quark") {
+      const maxQuarkAttempts = quarkTaskDone ? 2 : 4
       try {
-        videos = await listQuarkVideosRecursive(latestAcc, targetDirId)
+        for (let attempt = 0; attempt < maxQuarkAttempts; attempt++) {
+          checkCancelled()
+          videos = await listQuarkVideosRecursive(latestAcc, targetDirId)
+          if (videos.length > 0) break
+          if (attempt < maxQuarkAttempts - 1) {
+            report(42 + attempt * 5, "正在等待夸克目录同步...")
+            if (typeof host.sleep === "function") host.sleep(900 + attempt * 500)
+          }
+        }
       } catch (err) {
         if (targetDirWasEmpty && targetDirId) {
           await deleteQuarkFiles(latestAcc.cookie, [targetDirId])
         }
         throw err
       }
-      if (videos.length === 0 && targetDirWasEmpty && targetDirId) {
+      if (videos.length === 0 && targetDirWasEmpty && targetDirId && quarkTaskDone) {
         await deleteQuarkFiles(latestAcc.cookie, [targetDirId])
       }
     } else if (provider === "115") {

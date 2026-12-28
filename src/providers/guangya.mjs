@@ -204,8 +204,26 @@ export async function pollGuangyaQRLogin(session) {
 }
 
 export async function verifyGuangyaToken(credential, refreshToken = "") {
-  let accessToken = gyStr(credential).replace(/^Bearer\s+/i, "")
+  let rawCred = gyStr(credential)
+  let accessToken = ""
   let rToken = gyStr(refreshToken)
+  let clientId = GUANGYA_CLIENT_ID
+
+  if (rawCred.startsWith("{") && rawCred.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(rawCred)
+      accessToken = gyStr(parsed?.accessToken || parsed?.access_token).replace(/^Bearer\s+/i, "")
+      if (!rToken) rToken = gyStr(parsed?.refreshToken || parsed?.refresh_token)
+      if (parsed?.clientId || parsed?.client_id) {
+        clientId = gyStr(parsed.clientId || parsed.client_id) || GUANGYA_CLIENT_ID
+      }
+    } catch {
+      // fall through to standard string parsing
+    }
+  } else {
+    accessToken = rawCred.replace(/^Bearer\s+/i, "")
+  }
+
   if (!accessToken && !rToken) {
     throw new Error("光鸭 Token 或 RefreshToken 不能为空")
   }
@@ -215,11 +233,11 @@ export async function verifyGuangyaToken(credential, refreshToken = "") {
     accessToken = ""
   }
   if (!accessToken && rToken) {
-    const refreshed = await refreshGuangyaTokens(rToken, GUANGYA_CLIENT_ID)
+    const refreshed = await refreshGuangyaTokens(rToken, clientId)
     accessToken = refreshed.accessToken
     rToken = refreshed.refreshToken
   }
-  return fetchGuangyaProfile(accessToken, rToken, GUANGYA_CLIENT_ID)
+  return fetchGuangyaProfile(accessToken, rToken, clientId)
 }
 
 async function guangyaAuthPost(account, apiPath, payload) {

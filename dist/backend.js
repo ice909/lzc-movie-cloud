@@ -91,6 +91,19 @@ function sanitizeManualCredential(provider, raw) {
   if (!cleaned) return "";
   if (provider === "guangya") {
     cleaned = cleaned.replace(/^authorization\s*:\s*/i, "").replace(/^bearer\s+/i, "").trim();
+    if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(cleaned);
+        const at = String(parsed?.accessToken || parsed?.access_token || "").trim();
+        const rt = String(parsed?.refreshToken || parsed?.refresh_token || "").trim();
+        if (at && /^[\x21-\x7e]{6,}$/.test(at) || rt && /^[\x21-\x7e]{6,}$/.test(rt)) {
+          return cleaned;
+        }
+      } catch {
+        return "";
+      }
+      return "";
+    }
     if (!cleaned || !/^[\x21-\x7e]{6,}$/.test(cleaned)) {
       return "";
     }
@@ -209,7 +222,7 @@ var RE_BRACKET_NOISE = /^(?:\d{4}|\d+(?:\.\d+)?\s*[GMK]B?|(?:4K|2160P|1080P|720P
 var RE_SEASON_SUFFIX = /(?:\s*第\s*[一二三四五六七八九十两\d]+\s*[季期部].*|\s*Season\s*\d+.*|\s*[一二三四五六七八九十两\d]*季合集.*|\s*全\s*[一二三四五六七八九十两\d]+\s*季.*|\s*\d+\s*部合集.*|\s*真人版.*|\s*合集.*)$/i;
 var RE_MULTI_DISC_PREFIX_END = /(?:^|[\s._\-])(?:cd|disc|part|pt)$/i;
 var RE_CODEC_OR_SEASON_PREFIX_END = /(?:^|[\s._\-])(?:h|x|s|season|ep?|第)$/i;
-var RE_EXPLICIT_MOVIE_COLLECTION_HINT = /(?:电影|部曲|全?\d+\s*部(?:合集|电影)?)/i;
+var RE_EXPLICIT_MOVIE_COLLECTION_HINT = /(?:电影|合集|系列|部曲|打包|大合集|全系列|多部|影集|片单|全?\d+\s*部(?:合集|电影)?)/i;
 var RE_GENERIC_SERIES_HINT = /^(?:(?:夸克|115|光鸭)?(?:网盘)?(?:分享链接?|转存|资源|合集|文件)|懒猫影视转存|云盘影视|影视|电影|剧集|电视剧|连续剧|网剧|短剧|国产剧|港剧|台剧|韩剧|日剧|美剧|英剧|泰剧|动漫|动画|番剧|综艺|纪录片|视频|新建文件夹)$/i;
 var RESOLUTION_NUMS = /* @__PURE__ */ new Set([360, 480, 720, 1080, 2160]);
 function isSpamAdFile(filename, relDir = "") {
@@ -299,6 +312,16 @@ function parseShareLink(rawInput, explicitPassword = "") {
     const pwdMatch = text.match(/(?:提取码|访问码|密码|receive_code|password|pwd)\s*[:：=\s]\s*([A-Za-z0-9]{4})\b/i);
     if (pwdMatch) pwd = pwdMatch[1];
   }
+  let title = "";
+  const quotedTitleMatch = text.match(/「([^」]{1,80})」/);
+  if (quotedTitleMatch) {
+    title = String(quotedTitleMatch[1] || "").trim();
+  } else {
+    const labeledTitleMatch = text.match(/(?:文件|名称|片名|标题)\s*[:：]\s*([^\n\r链]{1,80})/);
+    if (labeledTitleMatch) {
+      title = String(labeledTitleMatch[1] || "").replace(/https?:\/\/\S+/gi, "").trim();
+    }
+  }
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -310,21 +333,26 @@ function parseShareLink(rawInput, explicitPassword = "") {
   if (!pwd) {
     pwd = parsed.searchParams.get("pwd") || parsed.searchParams.get("password") || parsed.searchParams.get("receive_code") || "";
   }
+  if (!pwd && parsed.hash) {
+    const hashPwd = parsed.hash.match(/(?:提取码|访问码|密码|receive_code|password|pwd)\s*[:：=\s]\s*([A-Za-z0-9]{4})\b/i);
+    if (hashPwd) pwd = hashPwd[1];
+  }
+  const cleanUrl = rawUrl.replace(/#.*$/, "");
   if (host2.includes("quark.cn") || host2.includes("qoark.cn")) {
     const m = pathname.match(/\/s\/([A-Za-z0-9]+)/);
     if (!m) return null;
-    const normalizedUrl = rawUrl.replace(/pan\.qoark\.cn/i, "pan.quark.cn");
-    return { provider: "quark", shareId: m[1], password: pwd, rawUrl: normalizedUrl };
+    const normalizedUrl = cleanUrl.replace(/pan\.qoark\.cn/i, "pan.quark.cn");
+    return { provider: "quark", shareId: m[1], password: pwd, rawUrl: normalizedUrl, ...title ? { title } : {} };
   }
   if (host2.includes("115.com") || host2.includes("115cdn.com") || host2.includes("anxia.com")) {
     const m = pathname.match(/\/s\/([A-Za-z0-9]+)/);
     if (!m) return null;
-    return { provider: "115", shareId: m[1], password: pwd, rawUrl };
+    return { provider: "115", shareId: m[1], password: pwd, rawUrl: cleanUrl, ...title ? { title } : {} };
   }
   if (host2.includes("guangyapan.com")) {
     const m = pathname.match(/\/(?:s|share)\/([A-Za-z0-9_-]+)/);
     if (!m) return null;
-    return { provider: "guangya", shareId: m[1], password: pwd, rawUrl };
+    return { provider: "guangya", shareId: m[1], password: pwd, rawUrl: cleanUrl, ...title ? { title } : {} };
   }
   return null;
 }
@@ -451,7 +479,28 @@ function cleanMediaTitle(raw) {
 function stripSeasonSuffix(title) {
   return String(title || "").replace(RE_SEASON_SUFFIX, "").trim();
 }
-var CN_NUM_MAP = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+var CN_NUM_MAP = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+function parseCnInteger(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return Number(s);
+  let total = 0;
+  let current = 0;
+  for (const ch of s) {
+    if (ch === "百") {
+      total += (current || 1) * 100;
+      current = 0;
+    } else if (ch === "十") {
+      total += (current || 1) * 10;
+      current = 0;
+    } else if (Object.prototype.hasOwnProperty.call(CN_NUM_MAP, ch)) {
+      current = CN_NUM_MAP[ch];
+    } else {
+      return 0;
+    }
+  }
+  return total + current;
+}
 function extractSeasonFromText(text) {
   const s = String(text || "");
   const cnSe = s.match(/第\s*(\d{1,2})\s*季|Season[\s._-]*(\d{1,2})|\b[Ss](\d{1,2})\b/i);
@@ -459,9 +508,10 @@ function extractSeasonFromText(text) {
     const n = Number(cnSe[1] || cnSe[2] || cnSe[3] || 0);
     if (n > 0 && n < 100) return n;
   }
-  const cnWord = s.match(/第\s*([一二两三四五六七八九十])\s*[季期]/);
-  if (cnWord && CN_NUM_MAP[cnWord[1]]) {
-    return CN_NUM_MAP[cnWord[1]];
+  const cnWord = s.match(/第\s*([一二两三四五六七八九十]{1,3})\s*[季期]/);
+  if (cnWord) {
+    const n = parseCnInteger(cnWord[1]);
+    if (n > 0 && n < 100) return n;
   }
   return 0;
 }
@@ -477,11 +527,26 @@ function extractSeasonEpisodeClassified(filename, relDir = "") {
     const season = extractSeasonFromText(name) || dirSeason || 1;
     return { season, episode: Number(cnEp[1]), kind: "strong" };
   }
+  const cnWordEp = name.match(/第\s*([一二两三四五六七八九十百零]{1,5})\s*[集话話期]/);
+  if (cnWordEp) {
+    const ep = parseCnInteger(cnWordEp[1]);
+    if (ep > 0) {
+      const season = extractSeasonFromText(name) || dirSeason || 1;
+      return { season, episode: ep, kind: "strong" };
+    }
+  }
   const simpleEp = name.match(/(?:^|[\s.\-_\[（(])[Ee][Pp]?(\d{1,4})(?:$|[\s.\-_\]）)])/);
   if (simpleEp) {
     return { season: dirSeason || 1, episode: Number(simpleEp[1]), kind: "strong" };
   }
   const stem = fileStem(name);
+  const bracketEp = stem.match(/[\[【]\s*(\d{1,3})\s*[\]】]/);
+  if (bracketEp) {
+    const rawN = Number(bracketEp[1]);
+    if (rawN > 0 && rawN <= 999 && rawN !== 360 && rawN !== 480 && rawN !== 720) {
+      return { season: dirSeason || 1, episode: rawN, kind: "delimited" };
+    }
+  }
   const delim = stem.match(
     /(?:_(\d{1,3})_|\s-\s*(\d{1,3})(?:[\s.\-_\[（(]|$)|\.(\d{2,3})\.(?:4K|2160p|1080p|720p|HD|WEB|BD|UHD|HEVC|H\.?265|H\.?264|国|粤|中))/i
   );
@@ -818,10 +883,10 @@ function classifyTransferVideos(hintTitle, rawVideos) {
   const prefixEpisodes = prefixMatch.count;
   const episodeOverrides = prefixMatch.matched.size > 0 ? prefixMatch.matched : null;
   let isMovieCollection = false;
-  if (strongEpisodes === 0 && delimitedEpisodes < 2 && prefixEpisodes < 2 && dateStampedFiles < 2 && videos.length >= 2) {
+  if (strongEpisodes === 0 && delimitedEpisodes < 2 && prefixEpisodes < 2 && dateStampedFiles < 2 && videos.length >= 2 && !isSeriesCue(hintTitle)) {
     if (distinctYears.size >= 2) {
       isMovieCollection = true;
-    } else if (bareEpisodes === 0 && distinctMovieKeys.size >= 2 && !isSeriesCue(hintTitle)) {
+    } else if (bareEpisodes === 0 && distinctMovieKeys.size >= 2 && RE_EXPLICIT_MOVIE_COLLECTION_HINT.test(String(hintTitle || ""))) {
       isMovieCollection = true;
     }
   }
@@ -833,7 +898,7 @@ function classifyTransferVideos(hintTitle, rawVideos) {
       videos: nonBonusVideos.length > 0 ? nonBonusVideos : videos
     };
   }
-  const isTV = strongEpisodes > 0 || delimitedEpisodes >= 2 || prefixEpisodes >= 2 || dateStampedFiles >= 2 || bareEpisodes >= 2 || bareEpisodes > 0 && isSeriesCue(hintTitle) || videos.length > 1 && isSeriesCue(hintTitle);
+  const isTV = strongEpisodes > 0 || delimitedEpisodes >= 2 || prefixEpisodes >= 2 || dateStampedFiles >= 2 || bareEpisodes >= 2 || bareEpisodes > 0 && isSeriesCue(hintTitle) || videos.length > 1 && isSeriesCue(hintTitle) || videos.length >= 2 && distinctMovieKeys.size >= 2;
   let preferredYear = cleanedHintObj.year || fileYear;
   if (!isTV && fileYear > 0 && distinctYears.size === 1) {
     preferredYear = fileYear;
@@ -1001,6 +1066,45 @@ var MISMATCH_LATIN_STOPWORDS = /* @__PURE__ */ new Set([
 ]);
 function hasCJKChar(s) {
   return /[\u4e00-\u9fff]/.test(String(s || ""));
+}
+var RE_OBFUSCATED_CJK_SYMBOL = /[\u4e00-\u9fff][@*#$%^&+=~\\/|·•\-_]+[\u4e00-\u9fffA-Za-z]/;
+var RE_OBFUSCATED_CJK_PINYIN_SANDWICH = /[\u4e00-\u9fff][A-Za-z][\u4e00-\u9fff]/;
+var RE_OBFUSCATED_CJK_TRAILING_PINYIN = /^[\u4e00-\u9fff]{1,6}(?:[-_@*#·•]?[A-Za-z][-_@*#·•]?[\u4e00-\u9fff]?){2,}$/;
+function isObfuscatedCjkTitle(raw) {
+  const s = String(raw || "").trim();
+  if (!s || !hasCJKChar(s)) return false;
+  return RE_OBFUSCATED_CJK_SYMBOL.test(s) || RE_OBFUSCATED_CJK_PINYIN_SANDWICH.test(s) || RE_OBFUSCATED_CJK_TRAILING_PINYIN.test(s);
+}
+function deobfuscateCjkText(raw) {
+  let s = String(raw || "").trim();
+  if (!s || !hasCJKChar(s)) return s;
+  for (let i = 0; i < 6; i++) {
+    const next = s.replace(/([\u4e00-\u9fff])[@*#$%^&+=~\\/|·•\-_]+([\u4e00-\u9fffA-Za-z])/g, "$1$2").replace(/([\u4e00-\u9fff])[A-Za-z]([\u4e00-\u9fff])/g, "$1$2");
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(/\s+/g, " ").trim();
+}
+function isOrderedSubsequence(sub, full) {
+  if (!sub || !full || sub.length > full.length) return false;
+  let i = 0;
+  for (let j = 0; j < full.length && i < sub.length; j++) {
+    if (sub[i] === full[j]) i += 1;
+  }
+  return i === sub.length;
+}
+function isObfuscatedVariantOf(candidateRaw, canonicalRaw) {
+  const candClean = cleanMediaTitle(candidateRaw).title || String(candidateRaw || "").trim();
+  const canonClean = cleanMediaTitle(canonicalRaw).title || String(canonicalRaw || "").trim();
+  if (!candClean || !canonClean || candClean === canonClean) return false;
+  if (!isObfuscatedCjkTitle(candClean) || isObfuscatedCjkTitle(canonClean)) return false;
+  const candCjk = candClean.replace(/[^\u4e00-\u9fff]/g, "");
+  const canonCjk = canonClean.replace(/[^\u4e00-\u9fff]/g, "");
+  if (candCjk.length < 2 || canonCjk.length < 2) return false;
+  if (!isOrderedSubsequence(candCjk, canonCjk)) return false;
+  const coverage = candCjk.length / canonCjk.length;
+  const missing = canonCjk.length - candCjk.length;
+  return coverage >= 0.5 && missing <= Math.max(2, Math.floor(canonCjk.length / 2));
 }
 function hasSharedCJKBigram(a, b) {
   const cjkA = String(a || "").replace(/[^\u4e00-\u9fff]/g, "");
@@ -1756,8 +1860,23 @@ async function pollGuangyaQRLogin(session) {
   }
 }
 async function verifyGuangyaToken(credential, refreshToken = "") {
-  let accessToken = gyStr(credential).replace(/^Bearer\s+/i, "");
+  let rawCred = gyStr(credential);
+  let accessToken = "";
   let rToken = gyStr(refreshToken);
+  let clientId = GUANGYA_CLIENT_ID;
+  if (rawCred.startsWith("{") && rawCred.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(rawCred);
+      accessToken = gyStr(parsed?.accessToken || parsed?.access_token).replace(/^Bearer\s+/i, "");
+      if (!rToken) rToken = gyStr(parsed?.refreshToken || parsed?.refresh_token);
+      if (parsed?.clientId || parsed?.client_id) {
+        clientId = gyStr(parsed.clientId || parsed.client_id) || GUANGYA_CLIENT_ID;
+      }
+    } catch {
+    }
+  } else {
+    accessToken = rawCred.replace(/^Bearer\s+/i, "");
+  }
   if (!accessToken && !rToken) {
     throw new Error("光鸭 Token 或 RefreshToken 不能为空");
   }
@@ -1766,11 +1885,11 @@ async function verifyGuangyaToken(credential, refreshToken = "") {
     accessToken = "";
   }
   if (!accessToken && rToken) {
-    const refreshed = await refreshGuangyaTokens(rToken, GUANGYA_CLIENT_ID);
+    const refreshed = await refreshGuangyaTokens(rToken, clientId);
     accessToken = refreshed.accessToken;
     rToken = refreshed.refreshToken;
   }
-  return fetchGuangyaProfile(accessToken, rToken, GUANGYA_CLIENT_ID);
+  return fetchGuangyaProfile(accessToken, rToken, clientId);
 }
 async function guangyaAuthPost(account, apiPath, payload) {
   const clientId = account.clientId || GUANGYA_CLIENT_ID;
@@ -4089,15 +4208,17 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
     throw new Error(await diagnoseQuarkTransferError(saveData?.message, "夸克转存提交失败", saveData?.code));
   }
   const taskId = saveData?.data?.task_id;
+  let taskDone = !taskId;
   if (taskId) {
     for (let i = 0; i < 45; i++) {
       let fatalTaskErr = null;
-      let taskDone = false;
       try {
-        const tResp = await quarkFetch(
-          `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
-          { headers: quarkHeaders(cookie), timeoutMs: 4e3 },
-          cookie
+        const tResp = trackCookie(
+          await quarkFetch(
+            `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+            { headers: quarkHeaders(cookie), timeoutMs: 4e3 },
+            cookie
+          )
         );
         const tData = await tResp.json();
         const td = tData?.data || null;
@@ -4111,7 +4232,8 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
               targetDirFid,
               shareTitle,
               existingVideos,
-              targetDirWasEmpty: false
+              targetDirWasEmpty: false,
+              taskDone: true
             };
           }
           const rawErr = td?.message || td?.error_msg || td?.save_as?.message || tData?.message || (td?.code ? `code=${td.code}` : "");
@@ -4132,7 +4254,8 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
     rootDirName: desiredRootName,
     targetDirFid,
     shareTitle,
-    targetDirWasEmpty
+    targetDirWasEmpty,
+    taskDone
   };
 }
 async function requestQuarkDownload(cookie, fid) {
@@ -4266,11 +4389,11 @@ var RE_MOCKBUSTER_SPAM = /(?:盗版|山寨|枪版|抢先版|最火.*资源|资�
 var RE_SEARCH_BONUS_NOISE = /(?:幕后特辑|幕后纪录片|幕后花絮|花絮|预告片?|宣传片|彩蛋|采访|特辑|制作特辑|Making\s+of|Behind\s+the\s+Scenes)/i;
 var RE_PURE_YEAR = /^(?:19|20)\d{2}$/;
 var RE_ISO_DATE = /\b(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}\b/g;
-var RE_TRAILING_PART_CN = /第?([二三四五六七八九十])[部季期]$/;
-var RE_TRAILING_ROMAN = /(ii|iii|iv)$/i;
-var RE_SEQUEL_RANGE = /(?:^|[^\d])([1-9])\s*[-~至+＋]\s*([1-9]|10)(?:$|[^\d])/g;
-var RE_PINYIN_LEAD_CJK = /^[A-Za-z]\s+[\u4e00-\u9fff]/;
-var RE_EMBED_SEQUEL_DIGIT = /^([\u4e00-\u9fff]{2,12})([^\d]{1,10})(\d)$/;
+var RE_TRAILING_PART_CN = /第?([二三四五六七八九十])[部季期]?$/;
+var RE_TRAILING_ROMAN = /(?:part)?(iv|iii|ii)$/i;
+var RE_SEQUEL_RANGE = /(?:^|[^\d.])([1-9])\s*(?:[-~至+＋、&/和到]|部\s*[+和&]\s*第?)\s*([1-9]|10)(?:[^\d集话期.]|$)/g;
+var RE_PINYIN_LEAD_CJK = /^[A-Za-z](?:\s+)?[\u4e00-\u9fff]{3,}/;
+var RE_EMBED_SEQUEL_DIGIT = /^([\u4e00-\u9fff]{2,6})([2-9])(之[\u4e00-\u9fff]{2,})$/;
 var RE_SEARCH_TV_CUE = /(?:第\s*[一二三四五六七八九十两\d]+\s*[季集话期]|全\s*\d+\s*[集话季期]|更新至|更至|连载|电视剧|剧集|美剧|韩剧|日剧|国产剧|港剧|台剧|泰剧|英剧|番剧|综艺|Season\s*\d+|(?:^|[^A-Za-z0-9])S\d{1,2}(?:E\d{1,4}|[-~至]S?\d{1,2}|$|[^A-Za-z0-9]))/i;
 var RE_SEARCH_MOVIE_CUE = /(?:电影版|剧场版|劇場版|大电影|独立电影|电影\s*\d{4})/i;
 var RE_COLLECTION_CUE = /(?:合集|系列|部曲|全集|打包|\d+\s*[-~至+]\s*\d+)/i;
@@ -4427,7 +4550,7 @@ function buildSearchHit({ rawLink, title, password = "", channel = "", datetime 
     datetime: String(datetime || ""),
     size: extractReleaseSize(cleanDetail),
     tags: extractReleaseTags(`${displayTitle} ${cleanDetail}`),
-    warning: detectReleaseWarning(cleanDetail),
+    warning: detectReleaseWarning(`${displayTitle} ${cleanDetail}`),
     verified: false
   };
 }
@@ -5054,7 +5177,11 @@ function scoreSingleKeyword(item, keyword, resolved = null) {
   }
   const embedM = normClean.match(RE_EMBED_SEQUEL_DIGIT);
   if (embedM) {
-    cleanNorms.push(embedM[1] + embedM[3]);
+    cleanNorms.push(embedM[1] + embedM[2]);
+  }
+  if (isObfuscatedCjkTitle(cleanTitle)) {
+    const deob = normalizeMatchText(deobfuscateCjkText(cleanTitle));
+    if (deob && !cleanNorms.includes(deob)) cleanNorms.push(deob);
   }
   const cjkLead = cleanTitle.split(/\s+/)[0] || "";
   if (cjkLead && cjkLead !== cleanTitle && hasCJKChar(cjkLead)) {
@@ -5131,6 +5258,9 @@ function scoreSingleKeyword(item, keyword, resolved = null) {
   }
   if (cleanNorms.some((cn) => cn.includes(normKw)) || normRaw.includes(normKw)) {
     return 240 + extraPenalty + metaAdjust;
+  }
+  if (isObfuscatedCjkTitle(cleanTitle) && (isObfuscatedVariantOf(cleanTitle, keyword) || resolved?.title && isObfuscatedVariantOf(cleanTitle, resolved.title))) {
+    return 620 + extraPenalty + metaAdjust;
   }
   if (matchText && matchTextHasCleanTitleMatch(matchText, normKw)) {
     return 520 + extraPenalty + metaAdjust;
@@ -5221,14 +5351,14 @@ function filterRelevantSearchItems(items, keyword, resolved = null, aliasQueries
 function annotateObfuscatedTitles(items, query, resolved = null, aliasQueries = []) {
   const displayTarget = pickSearchDisplayTitle(String(resolved?.title || query || ""));
   const normTarget = normalizeMatchText(displayTarget);
-  if (!displayTarget || !normTarget || RE_PURE_YEAR.test(normTarget)) return;
+  const hasUsableTarget = Boolean(displayTarget && normTarget && !RE_PURE_YEAR.test(normTarget));
   const normQuery = normalizeMatchText(query);
   const knownNorms = [];
   const addNorm = (s) => {
     const n = normalizeMatchText(s);
     if (n && Array.from(n).length >= 2 && !knownNorms.includes(n)) knownNorms.push(n);
   };
-  addNorm(displayTarget);
+  if (hasUsableTarget) addNorm(displayTarget);
   addNorm(query);
   if (resolved?.originalTitle) addNorm(resolved.originalTitle);
   if (Array.isArray(resolved?.altTitles)) {
@@ -5237,8 +5367,38 @@ function annotateObfuscatedTitles(items, query, resolved = null, aliasQueries = 
   if (Array.isArray(aliasQueries)) {
     for (const a of aliasQueries) addNorm(a);
   }
+  const cleanPeerTitles = [];
+  const seenPeers = /* @__PURE__ */ new Set();
+  const pushPeer = (t) => {
+    const c = cleanMediaTitle(t).title || String(t || "").trim();
+    if (!c || !hasCJKChar(c) || isObfuscatedCjkTitle(c)) return;
+    const key = normalizeMatchText(c);
+    if (key.length >= 2 && !seenPeers.has(key)) {
+      seenPeers.add(key);
+      cleanPeerTitles.push(c);
+    }
+  };
+  if (resolved?.title) pushPeer(resolved.title);
+  for (const a of aliasQueries || []) pushPeer(a);
+  for (const it of items || []) {
+    if (!it) continue;
+    pushPeer(it.cleanTitle || it.title);
+  }
   for (const it of items || []) {
     if (!it || !it.title) continue;
+    const rawClean = cleanMediaTitle(it.cleanTitle || it.title).title || String(it.cleanTitle || it.title);
+    if (isObfuscatedCjkTitle(rawClean)) {
+      const matchedCanonical = (hasUsableTarget && isObfuscatedVariantOf(rawClean, displayTarget) ? displayTarget : "") || cleanPeerTitles.find((peer) => isObfuscatedVariantOf(rawClean, peer)) || "";
+      if (matchedCanonical) {
+        it.cleanTitle = matchedCanonical;
+        it.displayTitle = matchedCanonical;
+        if (!normalizeMatchText(it.title).includes(normalizeMatchText(matchedCanonical))) {
+          it.title = `${matchedCanonical} (${it.title})`;
+        }
+        continue;
+      }
+    }
+    if (!hasUsableTarget) continue;
     const normTitle = normalizeMatchText(it.title);
     if (!normTitle) continue;
     if (knownNorms.some((kn) => normTitle.includes(kn))) continue;
@@ -5246,6 +5406,7 @@ function annotateObfuscatedTitles(items, query, resolved = null, aliasQueries = 
     if (hasCJKChar(displayTarget) && hasSharedCJKBigram(it.title, displayTarget)) continue;
     it.title = `${displayTarget} (${it.title})`;
     it.cleanTitle = displayTarget;
+    it.displayTitle = displayTarget;
   }
 }
 function computeRelevanceScore(item, keyword, resolved = null, aliasQueries = []) {
@@ -5377,7 +5538,11 @@ async function verifySearchCandidates(items, { expected = null, accounts = null,
       if (res !== null) {
         writeVerifyCache(
           st.vKey,
-          { alive: res, warning: "", sampleMeta: res === true ? st.sampleMeta || "" : "" },
+          {
+            alive: res,
+            warning: String(items[batch[j].idx]?.warning || ""),
+            sampleMeta: res === true ? st.sampleMeta || "" : ""
+          },
           res ? VERIFY_ALIVE_TTL_SEC : VERIFY_DEAD_TTL_SEC
         );
       }
@@ -5420,9 +5585,10 @@ async function verifySearchCandidates(items, { expected = null, accounts = null,
     const it = items[i];
     const st = states[i];
     if (st.checked && st.alive === false) continue;
+    const effectiveWarning = String(it.warning || st.warning || "");
+    if (effectiveWarning) continue;
     if (st.checked && st.alive === true) {
       it.verified = true;
-      if (st.warning && !it.warning) it.warning = st.warning;
     }
     out.push(it);
   }
@@ -5505,6 +5671,7 @@ async function searchCloudResources({
   const collect = (list) => {
     for (const rawItem of list || []) {
       if (!rawItem || !rawItem.shareKey) continue;
+      if (rawItem.warning) continue;
       if (isNonVideoNoiseItem(rawItem, q)) continue;
       if (typeof isDeadLink === "function" && isDeadLink(rawItem.driveType, rawItem.shareId)) {
         continue;
@@ -5677,7 +5844,7 @@ async function searchCloudResources({
     wave2Entries.push({ kind: "melost_retry", req: buildMelostRequest(wave1MelostQuery, 1, 2600) });
   }
   const exactMelostHits = Array.from(allByKey.values()).filter(
-    (it) => it.channel === "Melost" && scoreSingleKeyword(it, q, resolvedMedia) >= 640
+    (it) => it.channel === "Melost" && keywordRelevanceScore(it, q, resolvedMedia, aliasQueries) >= 640
   ).length;
   const shouldFetchAipanDetails = pageNum === 1 && matchedMovies.length > 0 && (exactMelostHits < 3 || !melostOk);
   if (shouldFetchAipanDetails) {
@@ -5833,7 +6000,7 @@ async function searchCloudResources({
       }
       if (aipanRaw.length > 0) {
         const seenKeys = new Set(allItems.map((it) => it.shareKey));
-        let extra = aipanRaw.filter((it) => !seenKeys.has(it.shareKey)).filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId))).filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia));
+        let extra = aipanRaw.filter((it) => !it.warning && !seenKeys.has(it.shareKey)).filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId))).filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia));
         extra = filterRelevantSearchItems(extra, q, resolvedMedia, aliasQueries);
         extra = sortCloudSearchResults(extra, "default", q, resolvedMedia, aliasQueries);
         extra = await verifySearchCandidates(extra, {
@@ -5865,7 +6032,7 @@ async function searchCloudResources({
         }
         if (rescueItems.length > 0) {
           const seenKeys = new Set(allItems.map((it) => it.shareKey));
-          let extra = rescueItems.filter((it) => !seenKeys.has(it.shareKey)).filter((it) => !isNonVideoNoiseItem(it, q)).filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId))).filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia));
+          let extra = rescueItems.filter((it) => !it.warning && !seenKeys.has(it.shareKey)).filter((it) => !isNonVideoNoiseItem(it, q)).filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId))).filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia));
           extra = filterRelevantSearchItems(extra, q, resolvedMedia, aliasQueries);
           extra = sortCloudSearchResults(extra, "default", q, resolvedMedia, aliasQueries);
           extra = await verifySearchCandidates(extra, {
@@ -6644,11 +6811,22 @@ function candidateYear(c) {
 function normalizeMatchTitle(s) {
   return normalizeTitleSymbols(String(s || "")).replace(/[^\p{L}\p{N}]+/gu, "").trim().toLowerCase();
 }
-function isExactTitleCandidate(c, normQuery) {
+function isExactTitleCandidate(c, normQuery, rawQuery = "") {
   if (!normQuery) return false;
-  const t = normalizeMatchTitle(c?.Title || c?.title || "");
-  const ot = normalizeMatchTitle(c?.OriginalTitle || c?.originalTitle || "");
-  return t && t === normQuery || ot && ot === normQuery;
+  const rawTitle = String(c?.Title || c?.title || "");
+  const rawOrig = String(c?.OriginalTitle || c?.originalTitle || "");
+  const t = normalizeMatchTitle(rawTitle);
+  const ot = normalizeMatchTitle(rawOrig);
+  if (t && t === normQuery || ot && ot === normQuery) return true;
+  const altList = Array.isArray(c?.AltTitles) ? c.AltTitles : Array.isArray(c?.altTitles) ? c.altTitles : [];
+  for (const alt of altList) {
+    const na = normalizeMatchTitle(alt);
+    if (na && na === normQuery) return true;
+  }
+  if (rawQuery && isObfuscatedCjkTitle(rawQuery) && rawTitle && isObfuscatedVariantOf(rawQuery, rawTitle)) {
+    return true;
+  }
+  return false;
 }
 function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") {
   const wantsBonus = isBonusOrAdFile(rawTitle);
@@ -6660,10 +6838,11 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") 
   });
   if (filtered.length === 0) return null;
   const normQuery = normalizeMatchTitle(queryTitle);
+  const obfRef = isObfuscatedCjkTitle(rawTitle) ? rawTitle : queryTitle;
   if (wantYear > 0) {
     if (normQuery) {
       const exactTitleAndYear = filtered.find(
-        (c) => candidateYear(c) === wantYear && isExactTitleCandidate(c, normQuery)
+        (c) => candidateYear(c) === wantYear && isExactTitleCandidate(c, normQuery, obfRef)
       );
       if (exactTitleAndYear) return exactTitleAndYear;
     }
@@ -6672,7 +6851,7 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") 
     if (normQuery) {
       const exactTitleNearYear = filtered.find((c) => {
         const y = candidateYear(c);
-        return y > 0 && Math.abs(y - wantYear) <= 1 && isExactTitleCandidate(c, normQuery);
+        return y > 0 && Math.abs(y - wantYear) <= 1 && isExactTitleCandidate(c, normQuery, obfRef);
       });
       if (exactTitleNearYear) return exactTitleNearYear;
     }
@@ -6683,7 +6862,7 @@ function pickBestTmdbCandidate(candidates, wantYear, rawTitle, queryTitle = "") 
     if (near) return near;
   }
   if (normQuery) {
-    const exactTitle = filtered.find((c) => isExactTitleCandidate(c, normQuery));
+    const exactTitle = filtered.find((c) => isExactTitleCandidate(c, normQuery, obfRef));
     if (exactTitle) return exactTitle;
   }
   return filtered[0];
@@ -6701,6 +6880,9 @@ function resolveTmdbMetadata({ rawTitle, year = 0, kind = "movie", fallbackTitle
   const hasLaterSeason = kind === "tv" && (extractSeasonFromText(rawTitle) >= 2 || seasonStripped && seasonStripped !== baseTitle);
   if (kind === "tv" && seasonStripped && seasonStripped !== baseTitle) addQuery(seasonStripped);
   addQuery(baseTitle);
+  if (isObfuscatedCjkTitle(baseTitle)) {
+    addQuery(deobfuscateCjkText(baseTitle));
+  }
   if (seasonStripped) {
     const fields = seasonStripped.split(/\s+/).filter(Boolean);
     if (fields.length >= 2 && containsHan(fields[0]) && !containsHan(fields[1])) addQuery(fields[0]);
@@ -7126,6 +7308,9 @@ function extractPosterQueryVariants(rawTitle, fallbackTitle = "") {
     if (s && s.length >= 2 && !variants.includes(s)) variants.push(s);
   };
   push(base);
+  if (isObfuscatedCjkTitle(base)) {
+    push(deobfuscateCjkText(base));
+  }
   const bilingualLead = /^([\u4e00-\u9fff0-9：:·\-]+)\s+[A-Za-z\u3040-\u30ff\uac00-\ud7af]/.exec(base);
   if (bilingualLead?.[1]) {
     push(bilingualLead[1]);
@@ -7186,7 +7371,7 @@ function resolvePosterMetaForTitle(rawTitle, year = 0, fallbackTitle = "") {
             resolvedTmdbId = Number(best.ID || best.tmdbId || 0) || 0;
             const candidateTitle = String(best.Title || best.title || "");
             if (candidateTitle) {
-              if (!primaryHasHan || normalizeMatchTitle(candidateTitle) === normPrimary) {
+              if (!primaryHasHan || normalizeMatchTitle(candidateTitle) === normPrimary || isObfuscatedVariantOf(primaryTitle, candidateTitle)) {
                 displayTitle = candidateTitle;
               }
             }
@@ -7648,15 +7833,33 @@ function resolveSearchTargetMetadata(keyword) {
   const years = new Set(matched.map((c) => candidateYear(c)).filter((y) => y > 0));
   const bestKind = String(best.Kind || best.mediaType || "").toLowerCase();
   const bestYear = candidateYear(best) || wantYear;
+  const bestPoster = String(best.PosterURL || best.posterUrl || best.poster || "").trim();
+  const bestTmdbId = Number(best.ID || best.tmdbId || 0) || 0;
   const meta = {
     title: String(best.Title || best.title || queryTitle).trim(),
     originalTitle: String(best.OriginalTitle || best.originalTitle || "").trim(),
     altTitles: Array.isArray(best.AltTitles) ? best.AltTitles.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 6) : [],
     mediaType: bestKind === "movie" || bestKind === "tv" ? bestKind : "",
     year: bestYear,
+    poster: bestPoster,
+    tmdbId: bestTmdbId,
     strictType: kinds.size === 1,
     strictYear: wantYear > 0 || years.size <= 1
   };
+  if (bestPoster && meta.title) {
+    const posterPayload = {
+      poster: bestPoster,
+      displayTitle: meta.title,
+      year: bestYear,
+      tmdbId: bestTmdbId
+    };
+    if (bestYear > 0) writeCacheJson(posterCacheKey(meta.title, bestYear), posterPayload, POSTER_CACHE_TTL_SEC);
+    writeCacheJson(posterCacheKey(meta.title, 0), posterPayload, POSTER_CACHE_TTL_SEC);
+    if (queryTitle && queryTitle.toLowerCase() !== meta.title.toLowerCase()) {
+      writeCacheJson(posterCacheKey(queryTitle, bestYear), posterPayload, POSTER_CACHE_TTL_SEC);
+      writeCacheJson(posterCacheKey(queryTitle, 0), posterPayload, POSTER_CACHE_TTL_SEC);
+    }
+  }
   writeCacheJson(cacheKey, { found: true, meta }, 21600);
   return meta;
 }
@@ -8166,10 +8369,11 @@ var backend_default = {
         }
         const sk = canonicalShareKey(directShare.provider, directShare.shareId);
         const existing = sk ? transferredByShareKey.get(sk) : null;
+        const directTitle = existing?.title || directShare.title || `${providerLabel(directShare.provider)}分享链接`;
         const directItem = {
           shareKey: sk || `${directShare.provider}:${directShare.shareId}`,
-          title: existing?.title || `${providerLabel(directShare.provider)}分享链接`,
-          displayTitle: existing?.title || `${providerLabel(directShare.provider)}分享链接`,
+          title: directTitle,
+          displayTitle: directTitle,
           link: directShare.rawUrl,
           password: directShare.password || "",
           driveType: directShare.provider,
@@ -8180,7 +8384,7 @@ var backend_default = {
           isDirectLink: true,
           transferred: existing ? { id: existing.id, title: existing.title, mediaId: Number(existing.mediaId || 0) } : null
         };
-        const items = enrichItemsWithPosters([directItem], existing?.title || "");
+        const items = enrichItemsWithPosters([directItem], existing?.title || directShare.title || "");
         return {
           items,
           ...importedMedia !== void 0 ? { importedMedia } : {},
@@ -8200,7 +8404,7 @@ var backend_default = {
       const effectiveKeyword = resolveExternalSearchKeyword(rawKeyword);
       const resolvedMedia = page <= 1 ? resolveSearchTargetMetadata(effectiveKeyword) : null;
       const settingsRev = Number(host?.context?.settingsRevision || 1);
-      const searchCacheKey = `cloud:search:v6:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`;
+      const searchCacheKey = `cloud:search:v7:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`;
       let baseResult = readCacheJson(searchCacheKey);
       if (!baseResult || !Array.isArray(baseResult.items)) {
         const fresh = await searchCloudResources({
@@ -8233,7 +8437,7 @@ var backend_default = {
         writeCacheJson(searchCacheKey, baseResult, SEARCH_CACHE_TTL_SEC);
       }
       const aliveItems = baseResult.items.filter(
-        (it) => it && it.shareKey && !isShareDeadLink(it.driveType, it.shareId)
+        (it) => it && it.shareKey && !it.warning && !isShareDeadLink(it.driveType, it.shareId)
       );
       const driveCounts = { all: aliveItems.length, quark: 0, "115": 0, guangya: 0 };
       for (const hit of aliveItems) {
@@ -8693,7 +8897,7 @@ var backend_default = {
       }
       const settings = normalizeSettings(host.settings.all());
       if (provider === "quark" || settings.preferProxyStream) {
-        return { kind: "proxyStream", url: streamInfo.url, headers: streamInfo.headers, cacheTtlSec: 120 };
+        return { kind: "proxyStream", url: streamInfo.url, headers: streamInfo.headers, cacheTtlSec: 300 };
       }
       return { kind: "redirect", url: streamInfo.url };
     }
@@ -8758,6 +8962,7 @@ async function executeProviderShareTransferAndList({
   let shareTitle = String(title || resumeShareTitle || "");
   let videos = Array.isArray(preloadedVideos) ? preloadedVideos : [];
   let targetDirWasEmpty = false;
+  let quarkTaskDone = true;
   if (!targetDirId) {
     report(10, `正在转存到${providerLabel(provider)}...`, {
       stage: "transferring",
@@ -8767,6 +8972,7 @@ async function executeProviderShareTransferAndList({
     let transferRes;
     try {
       if (provider === "quark") {
+        const prevQuarkCookie = account.cookie;
         transferRes = await transferQuarkShare(account, {
           shareId,
           password,
@@ -8775,8 +8981,18 @@ async function executeProviderShareTransferAndList({
         });
         targetDirId = String(transferRes.targetDirFid || "");
         targetDirWasEmpty = Boolean(transferRes.targetDirWasEmpty);
+        quarkTaskDone = transferRes.taskDone !== false;
+        const quarkPatch = {};
+        if (account.cookie && account.cookie !== prevQuarkCookie) {
+          quarkPatch.cookie = account.cookie;
+          quarkPatch.updatedAt = Date.now();
+        }
         if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
-          patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName });
+          quarkPatch.transferRootFid = transferRes.rootFid;
+          quarkPatch.transferRootName = transferRes.rootDirName;
+        }
+        if (Object.keys(quarkPatch).length > 0) {
+          patchAccount("quark", quarkPatch);
         }
       } else if (provider === "115") {
         transferRes = await transferPan115Share(account, {
@@ -8826,15 +9042,24 @@ async function executeProviderShareTransferAndList({
   if (videos.length === 0) {
     if (typeof host.sleep === "function") host.sleep(provider === "115" ? 600 : 300);
     if (provider === "quark") {
+      const maxQuarkAttempts = quarkTaskDone ? 2 : 4;
       try {
-        videos = await listQuarkVideosRecursive(latestAcc, targetDirId);
+        for (let attempt = 0; attempt < maxQuarkAttempts; attempt++) {
+          checkCancelled();
+          videos = await listQuarkVideosRecursive(latestAcc, targetDirId);
+          if (videos.length > 0) break;
+          if (attempt < maxQuarkAttempts - 1) {
+            report(42 + attempt * 5, "正在等待夸克目录同步...");
+            if (typeof host.sleep === "function") host.sleep(900 + attempt * 500);
+          }
+        }
       } catch (err) {
         if (targetDirWasEmpty && targetDirId) {
           await deleteQuarkFiles(latestAcc.cookie, [targetDirId]);
         }
         throw err;
       }
-      if (videos.length === 0 && targetDirWasEmpty && targetDirId) {
+      if (videos.length === 0 && targetDirWasEmpty && targetDirId && quarkTaskDone) {
         await deleteQuarkFiles(latestAcc.cookie, [targetDirId]);
       }
     } else if (provider === "115") {

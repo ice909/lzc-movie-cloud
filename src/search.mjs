@@ -2,10 +2,13 @@ import {
   DEFAULT_TG_CHANNELS,
   canonicalShareKey,
   cleanMediaTitle,
+  deobfuscateCjkText,
   extractBestYear,
   fileExt,
   hasCJKChar,
   hasSharedCJKBigram,
+  isObfuscatedCjkTitle,
+  isObfuscatedVariantOf,
   isSupportedProvider,
   isVideoFilename,
   isVideoFilenameMismatch,
@@ -77,11 +80,11 @@ const RE_MOCKBUSTER_SPAM = /(?:盗版|山寨|枪版|抢先版|最火.*资源|资
 const RE_SEARCH_BONUS_NOISE = /(?:幕后特辑|幕后纪录片|幕后花絮|花絮|预告片?|宣传片|彩蛋|采访|特辑|制作特辑|Making\s+of|Behind\s+the\s+Scenes)/i
 const RE_PURE_YEAR = /^(?:19|20)\d{2}$/
 const RE_ISO_DATE = /\b(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}\b/g
-const RE_TRAILING_PART_CN = /第?([二三四五六七八九十])[部季期]$/
-const RE_TRAILING_ROMAN = /(ii|iii|iv)$/i
-const RE_SEQUEL_RANGE = /(?:^|[^\d])([1-9])\s*[-~至+＋]\s*([1-9]|10)(?:$|[^\d])/g
-const RE_PINYIN_LEAD_CJK = /^[A-Za-z]\s+[\u4e00-\u9fff]/
-const RE_EMBED_SEQUEL_DIGIT = /^([\u4e00-\u9fff]{2,12})([^\d]{1,10})(\d)$/
+const RE_TRAILING_PART_CN = /第?([二三四五六七八九十])[部季期]?$/
+const RE_TRAILING_ROMAN = /(?:part)?(iv|iii|ii)$/i
+const RE_SEQUEL_RANGE = /(?:^|[^\d.])([1-9])\s*(?:[-~至+＋、&/和到]|部\s*[+和&]\s*第?)\s*([1-9]|10)(?:[^\d集话期.]|$)/g
+const RE_PINYIN_LEAD_CJK = /^[A-Za-z](?:\s+)?[\u4e00-\u9fff]{3,}/
+const RE_EMBED_SEQUEL_DIGIT = /^([\u4e00-\u9fff]{2,6})([2-9])(之[\u4e00-\u9fff]{2,})$/
 const RE_SEARCH_TV_CUE =
   /(?:第\s*[一二三四五六七八九十两\d]+\s*[季集话期]|全\s*\d+\s*[集话季期]|更新至|更至|连载|电视剧|剧集|美剧|韩剧|日剧|国产剧|港剧|台剧|泰剧|英剧|番剧|综艺|Season\s*\d+|(?:^|[^A-Za-z0-9])S\d{1,2}(?:E\d{1,4}|[-~至]S?\d{1,2}|$|[^A-Za-z0-9]))/i
 const RE_SEARCH_MOVIE_CUE = /(?:电影版|剧场版|劇場版|大电影|独立电影|电影\s*\d{4})/i
@@ -258,7 +261,7 @@ function buildSearchHit({ rawLink, title, password = "", channel = "", datetime 
     datetime: String(datetime || ""),
     size: extractReleaseSize(cleanDetail),
     tags: extractReleaseTags(`${displayTitle} ${cleanDetail}`),
-    warning: detectReleaseWarning(cleanDetail),
+    warning: detectReleaseWarning(`${displayTitle} ${cleanDetail}`),
     verified: false,
   }
 }
@@ -1124,7 +1127,11 @@ function scoreSingleKeyword(item, keyword, resolved = null) {
   }
   const embedM = normClean.match(RE_EMBED_SEQUEL_DIGIT)
   if (embedM) {
-    cleanNorms.push(embedM[1] + embedM[3])
+    cleanNorms.push(embedM[1] + embedM[2])
+  }
+  if (isObfuscatedCjkTitle(cleanTitle)) {
+    const deob = normalizeMatchText(deobfuscateCjkText(cleanTitle))
+    if (deob && !cleanNorms.includes(deob)) cleanNorms.push(deob)
   }
   const cjkLead = cleanTitle.split(/\s+/)[0] || ""
   if (cjkLead && cjkLead !== cleanTitle && hasCJKChar(cjkLead)) {
@@ -1213,6 +1220,12 @@ function scoreSingleKeyword(item, keyword, resolved = null) {
 
   if (cleanNorms.some((cn) => cn.includes(normKw)) || normRaw.includes(normKw)) {
     return 240 + extraPenalty + metaAdjust
+  }
+  if (
+    isObfuscatedCjkTitle(cleanTitle) &&
+    (isObfuscatedVariantOf(cleanTitle, keyword) || (resolved?.title && isObfuscatedVariantOf(cleanTitle, resolved.title)))
+  ) {
+    return 620 + extraPenalty + metaAdjust
   }
   if (matchText && matchTextHasCleanTitleMatch(matchText, normKw)) {
     return 520 + extraPenalty + metaAdjust
@@ -1320,7 +1333,7 @@ export function filterRelevantSearchItems(items, keyword, resolved = null, alias
 export function annotateObfuscatedTitles(items, query, resolved = null, aliasQueries = []) {
   const displayTarget = pickSearchDisplayTitle(String(resolved?.title || query || ""))
   const normTarget = normalizeMatchText(displayTarget)
-  if (!displayTarget || !normTarget || RE_PURE_YEAR.test(normTarget)) return
+  const hasUsableTarget = Boolean(displayTarget && normTarget && !RE_PURE_YEAR.test(normTarget))
 
   const normQuery = normalizeMatchText(query)
   const knownNorms = []
@@ -1328,7 +1341,7 @@ export function annotateObfuscatedTitles(items, query, resolved = null, aliasQue
     const n = normalizeMatchText(s)
     if (n && Array.from(n).length >= 2 && !knownNorms.includes(n)) knownNorms.push(n)
   }
-  addNorm(displayTarget)
+  if (hasUsableTarget) addNorm(displayTarget)
   addNorm(query)
   if (resolved?.originalTitle) addNorm(resolved.originalTitle)
   if (Array.isArray(resolved?.altTitles)) {
@@ -1338,8 +1351,48 @@ export function annotateObfuscatedTitles(items, query, resolved = null, aliasQue
     for (const a of aliasQueries) addNorm(a)
   }
 
+  // Collect clean non-obfuscated CJK titles from peer items in the same search batch
+  // so substring queries (e.g. "小卖部") can still normalize "云@边有G小卖部" -> "云边有个小卖部".
+  const cleanPeerTitles = []
+  const seenPeers = new Set()
+  const pushPeer = (t) => {
+    const c = cleanMediaTitle(t).title || String(t || "").trim()
+    if (!c || !hasCJKChar(c) || isObfuscatedCjkTitle(c)) return
+    const key = normalizeMatchText(c)
+    if (key.length >= 2 && !seenPeers.has(key)) {
+      seenPeers.add(key)
+      cleanPeerTitles.push(c)
+    }
+  }
+  if (resolved?.title) pushPeer(resolved.title)
+  for (const a of aliasQueries || []) pushPeer(a)
+  for (const it of items || []) {
+    if (!it) continue
+    pushPeer(it.cleanTitle || it.title)
+  }
+
   for (const it of items || []) {
     if (!it || !it.title) continue
+    const rawClean = cleanMediaTitle(it.cleanTitle || it.title).title || String(it.cleanTitle || it.title)
+
+    // Pass 1: Semi-obfuscated CJK title (e.g. "云@边有G小卖部" -> "云边有个小卖部")
+    if (isObfuscatedCjkTitle(rawClean)) {
+      const matchedCanonical =
+        (hasUsableTarget && isObfuscatedVariantOf(rawClean, displayTarget) ? displayTarget : "") ||
+        cleanPeerTitles.find((peer) => isObfuscatedVariantOf(rawClean, peer)) ||
+        ""
+      if (matchedCanonical) {
+        it.cleanTitle = matchedCanonical
+        it.displayTitle = matchedCanonical
+        if (!normalizeMatchText(it.title).includes(normalizeMatchText(matchedCanonical))) {
+          it.title = `${matchedCanonical} (${it.title})`
+        }
+        continue
+      }
+    }
+
+    // Pass 2: Fully homophone/pinyin obfuscated title (e.g. "X 新吻钕旺.2160p" -> "新闻女王 (X 新吻钕旺.2160p)")
+    if (!hasUsableTarget) continue
     const normTitle = normalizeMatchText(it.title)
     if (!normTitle) continue
     if (knownNorms.some((kn) => normTitle.includes(kn))) continue
@@ -1347,6 +1400,7 @@ export function annotateObfuscatedTitles(items, query, resolved = null, aliasQue
     if (hasCJKChar(displayTarget) && hasSharedCJKBigram(it.title, displayTarget)) continue
     it.title = `${displayTarget} (${it.title})`
     it.cleanTitle = displayTarget
+    it.displayTitle = displayTarget
   }
 }
 
@@ -1496,7 +1550,11 @@ export async function verifySearchCandidates(items, { expected = null, accounts 
       if (res !== null) {
         writeVerifyCache(
           st.vKey,
-          { alive: res, warning: "", sampleMeta: res === true ? st.sampleMeta || "" : "" },
+          {
+            alive: res,
+            warning: String(items[batch[j].idx]?.warning || ""),
+            sampleMeta: res === true ? st.sampleMeta || "" : "",
+          },
           res ? VERIFY_ALIVE_TTL_SEC : VERIFY_DEAD_TTL_SEC
         )
       }
@@ -1543,9 +1601,10 @@ export async function verifySearchCandidates(items, { expected = null, accounts 
     const it = items[i]
     const st = states[i]
     if (st.checked && st.alive === false) continue
+    const effectiveWarning = String(it.warning || st.warning || "")
+    if (effectiveWarning) continue
     if (st.checked && st.alive === true) {
       it.verified = true
-      if (st.warning && !it.warning) it.warning = st.warning
     }
     out.push(it)
   }
@@ -1637,6 +1696,7 @@ export async function searchCloudResources({
   const collect = (list) => {
     for (const rawItem of list || []) {
       if (!rawItem || !rawItem.shareKey) continue
+      if (rawItem.warning) continue
       if (isNonVideoNoiseItem(rawItem, q)) continue
       if (typeof isDeadLink === "function" && isDeadLink(rawItem.driveType, rawItem.shareId)) {
         continue
@@ -1829,7 +1889,7 @@ export async function searchCloudResources({
     wave2Entries.push({ kind: "melost_retry", req: buildMelostRequest(wave1MelostQuery, 1, 2600) })
   }
   const exactMelostHits = Array.from(allByKey.values()).filter(
-    (it) => it.channel === "Melost" && scoreSingleKeyword(it, q, resolvedMedia) >= 640
+    (it) => it.channel === "Melost" && keywordRelevanceScore(it, q, resolvedMedia, aliasQueries) >= 640
   ).length
   const shouldFetchAipanDetails =
     pageNum === 1 && matchedMovies.length > 0 && (exactMelostHits < 3 || !melostOk)
@@ -2017,7 +2077,7 @@ export async function searchCloudResources({
       if (aipanRaw.length > 0) {
         const seenKeys = new Set(allItems.map((it) => it.shareKey))
         let extra = aipanRaw
-          .filter((it) => !seenKeys.has(it.shareKey))
+          .filter((it) => !it.warning && !seenKeys.has(it.shareKey))
           .filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId)))
           .filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia))
         extra = filterRelevantSearchItems(extra, q, resolvedMedia, aliasQueries)
@@ -2061,7 +2121,7 @@ export async function searchCloudResources({
         if (rescueItems.length > 0) {
           const seenKeys = new Set(allItems.map((it) => it.shareKey))
           let extra = rescueItems
-            .filter((it) => !seenKeys.has(it.shareKey))
+            .filter((it) => !it.warning && !seenKeys.has(it.shareKey))
             .filter((it) => !isNonVideoNoiseItem(it, q))
             .filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId)))
             .filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia))

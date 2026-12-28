@@ -955,15 +955,17 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
 
   // 5. Poll save task (up to 45 retries x 600ms = 27s for large TV folders, resilient to transient blips)
   const taskId = saveData?.data?.task_id
+  let taskDone = !taskId
   if (taskId) {
     for (let i = 0; i < 45; i++) {
       let fatalTaskErr = null
-      let taskDone = false
       try {
-        const tResp = await quarkFetch(
-          `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
-          { headers: quarkHeaders(cookie), timeoutMs: 4000 },
-          cookie
+        const tResp = trackCookie(
+          await quarkFetch(
+            `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+            { headers: quarkHeaders(cookie), timeoutMs: 4000 },
+            cookie
+          )
         )
         const tData = await tResp.json()
         const td = tData?.data || null
@@ -978,6 +980,7 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
               shareTitle,
               existingVideos,
               targetDirWasEmpty: false,
+              taskDone: true,
             }
           }
           const rawErr =
@@ -1006,6 +1009,7 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
     targetDirFid,
     shareTitle,
     targetDirWasEmpty,
+    taskDone,
   }
 }
 

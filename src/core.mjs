@@ -80,6 +80,19 @@ export function sanitizeManualCredential(provider, raw) {
       .replace(/^authorization\s*:\s*/i, "")
       .replace(/^bearer\s+/i, "")
       .trim()
+    if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(cleaned)
+        const at = String(parsed?.accessToken || parsed?.access_token || "").trim()
+        const rt = String(parsed?.refreshToken || parsed?.refresh_token || "").trim()
+        if ((at && /^[\x21-\x7e]{6,}$/.test(at)) || (rt && /^[\x21-\x7e]{6,}$/.test(rt))) {
+          return cleaned
+        }
+      } catch {
+        return ""
+      }
+      return ""
+    }
     if (!cleaned || !/^[\x21-\x7e]{6,}$/.test(cleaned)) {
       return ""
     }
@@ -229,7 +242,7 @@ const RE_SEASON_SUFFIX =
   /(?:\s*第\s*[一二三四五六七八九十两\d]+\s*[季期部].*|\s*Season\s*\d+.*|\s*[一二三四五六七八九十两\d]*季合集.*|\s*全\s*[一二三四五六七八九十两\d]+\s*季.*|\s*\d+\s*部合集.*|\s*真人版.*|\s*合集.*)$/i
 const RE_MULTI_DISC_PREFIX_END = /(?:^|[\s._\-])(?:cd|disc|part|pt)$/i
 const RE_CODEC_OR_SEASON_PREFIX_END = /(?:^|[\s._\-])(?:h|x|s|season|ep?|第)$/i
-const RE_EXPLICIT_MOVIE_COLLECTION_HINT = /(?:电影|部曲|全?\d+\s*部(?:合集|电影)?)/i
+const RE_EXPLICIT_MOVIE_COLLECTION_HINT = /(?:电影|合集|系列|部曲|打包|大合集|全系列|多部|影集|片单|全?\d+\s*部(?:合集|电影)?)/i
 const RE_GENERIC_SERIES_HINT =
   /^(?:(?:夸克|115|光鸭)?(?:网盘)?(?:分享链接?|转存|资源|合集|文件)|懒猫影视转存|云盘影视|影视|电影|剧集|电视剧|连续剧|网剧|短剧|国产剧|港剧|台剧|韩剧|日剧|美剧|英剧|泰剧|动漫|动画|番剧|综艺|纪录片|视频|新建文件夹)$/i
 const RESOLUTION_NUMS = new Set([360, 480, 720, 1080, 2160])
@@ -333,6 +346,19 @@ export function parseShareLink(rawInput, explicitPassword = "") {
     if (pwdMatch) pwd = pwdMatch[1]
   }
 
+  let title = ""
+  const quotedTitleMatch = text.match(/「([^」]{1,80})」/)
+  if (quotedTitleMatch) {
+    title = String(quotedTitleMatch[1] || "").trim()
+  } else {
+    const labeledTitleMatch = text.match(/(?:文件|名称|片名|标题)\s*[:：]\s*([^\n\r链]{1,80})/)
+    if (labeledTitleMatch) {
+      title = String(labeledTitleMatch[1] || "")
+        .replace(/https?:\/\/\S+/gi, "")
+        .trim()
+    }
+  }
+
   let parsed
   try {
     parsed = new URL(rawUrl)
@@ -346,24 +372,29 @@ export function parseShareLink(rawInput, explicitPassword = "") {
   if (!pwd) {
     pwd = parsed.searchParams.get("pwd") || parsed.searchParams.get("password") || parsed.searchParams.get("receive_code") || ""
   }
+  if (!pwd && parsed.hash) {
+    const hashPwd = parsed.hash.match(/(?:提取码|访问码|密码|receive_code|password|pwd)\s*[:：=\s]\s*([A-Za-z0-9]{4})\b/i)
+    if (hashPwd) pwd = hashPwd[1]
+  }
+  const cleanUrl = rawUrl.replace(/#.*$/, "")
 
   if (host.includes("quark.cn") || host.includes("qoark.cn")) {
     const m = pathname.match(/\/s\/([A-Za-z0-9]+)/)
     if (!m) return null
-    const normalizedUrl = rawUrl.replace(/pan\.qoark\.cn/i, "pan.quark.cn")
-    return { provider: "quark", shareId: m[1], password: pwd, rawUrl: normalizedUrl }
+    const normalizedUrl = cleanUrl.replace(/pan\.qoark\.cn/i, "pan.quark.cn")
+    return { provider: "quark", shareId: m[1], password: pwd, rawUrl: normalizedUrl, ...(title ? { title } : {}) }
   }
 
   if (host.includes("115.com") || host.includes("115cdn.com") || host.includes("anxia.com")) {
     const m = pathname.match(/\/s\/([A-Za-z0-9]+)/)
     if (!m) return null
-    return { provider: "115", shareId: m[1], password: pwd, rawUrl }
+    return { provider: "115", shareId: m[1], password: pwd, rawUrl: cleanUrl, ...(title ? { title } : {}) }
   }
 
   if (host.includes("guangyapan.com")) {
     const m = pathname.match(/\/(?:s|share)\/([A-Za-z0-9_-]+)/)
     if (!m) return null
-    return { provider: "guangya", shareId: m[1], password: pwd, rawUrl }
+    return { provider: "guangya", shareId: m[1], password: pwd, rawUrl: cleanUrl, ...(title ? { title } : {}) }
   }
 
   return null
@@ -533,7 +564,29 @@ export function stripSeasonSuffix(title) {
   return String(title || "").replace(RE_SEASON_SUFFIX, "").trim()
 }
 
-const CN_NUM_MAP = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+const CN_NUM_MAP = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+
+function parseCnInteger(raw) {
+  const s = String(raw || "").trim()
+  if (!s) return 0
+  if (/^\d+$/.test(s)) return Number(s)
+  let total = 0
+  let current = 0
+  for (const ch of s) {
+    if (ch === "百") {
+      total += (current || 1) * 100
+      current = 0
+    } else if (ch === "十") {
+      total += (current || 1) * 10
+      current = 0
+    } else if (Object.prototype.hasOwnProperty.call(CN_NUM_MAP, ch)) {
+      current = CN_NUM_MAP[ch]
+    } else {
+      return 0
+    }
+  }
+  return total + current
+}
 
 export function extractSeasonFromText(text) {
   const s = String(text || "")
@@ -542,9 +595,10 @@ export function extractSeasonFromText(text) {
     const n = Number(cnSe[1] || cnSe[2] || cnSe[3] || 0)
     if (n > 0 && n < 100) return n
   }
-  const cnWord = s.match(/第\s*([一二两三四五六七八九十])\s*[季期]/)
-  if (cnWord && CN_NUM_MAP[cnWord[1]]) {
-    return CN_NUM_MAP[cnWord[1]]
+  const cnWord = s.match(/第\s*([一二两三四五六七八九十]{1,3})\s*[季期]/)
+  if (cnWord) {
+    const n = parseCnInteger(cnWord[1])
+    if (n > 0 && n < 100) return n
   }
   return 0
 }
@@ -564,12 +618,29 @@ export function extractSeasonEpisodeClassified(filename, relDir = "") {
     return { season, episode: Number(cnEp[1]), kind: "strong" }
   }
 
+  const cnWordEp = name.match(/第\s*([一二两三四五六七八九十百零]{1,5})\s*[集话話期]/)
+  if (cnWordEp) {
+    const ep = parseCnInteger(cnWordEp[1])
+    if (ep > 0) {
+      const season = extractSeasonFromText(name) || dirSeason || 1
+      return { season, episode: ep, kind: "strong" }
+    }
+  }
+
   const simpleEp = name.match(/(?:^|[\s.\-_\[（(])[Ee][Pp]?(\d{1,4})(?:$|[\s.\-_\]）)])/)
   if (simpleEp) {
     return { season: dirSeason || 1, episode: Number(simpleEp[1]), kind: "strong" }
   }
 
   const stem = fileStem(name)
+  const bracketEp = stem.match(/[\[【]\s*(\d{1,3})\s*[\]】]/)
+  if (bracketEp) {
+    const rawN = Number(bracketEp[1])
+    if (rawN > 0 && rawN <= 999 && rawN !== 360 && rawN !== 480 && rawN !== 720) {
+      return { season: dirSeason || 1, episode: rawN, kind: "delimited" }
+    }
+  }
+
   const delim = stem.match(
     /(?:_(\d{1,3})_|\s-\s*(\d{1,3})(?:[\s.\-_\[（(]|$)|\.(\d{2,3})\.(?:4K|2160p|1080p|720p|HD|WEB|BD|UHD|HEVC|H\.?265|H\.?264|国|粤|中))/i
   )
@@ -977,18 +1048,26 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
   const prefixEpisodes = prefixMatch.count
   const episodeOverrides = prefixMatch.matched.size > 0 ? prefixMatch.matched : null
 
-  // 2. Multi-movie collection detection (e.g. Spider-Man 6-movie boxset)
+  // 2. Multi-movie collection detection: ONLY split into per-file movie folders when there is
+  // positive evidence of a movie boxset (multiple distinct release years OR an explicit movie/collection
+  // hint like "电影"/"合集"/"系列"/"部曲"). Never default unrecognized multi-file TV series into
+  // one-folder-per-episode.
   let isMovieCollection = false
   if (
     strongEpisodes === 0 &&
     delimitedEpisodes < 2 &&
     prefixEpisodes < 2 &&
     dateStampedFiles < 2 &&
-    videos.length >= 2
+    videos.length >= 2 &&
+    !isSeriesCue(hintTitle)
   ) {
     if (distinctYears.size >= 2) {
       isMovieCollection = true
-    } else if (bareEpisodes === 0 && distinctMovieKeys.size >= 2 && !isSeriesCue(hintTitle)) {
+    } else if (
+      bareEpisodes === 0 &&
+      distinctMovieKeys.size >= 2 &&
+      RE_EXPLICIT_MOVIE_COLLECTION_HINT.test(String(hintTitle || ""))
+    ) {
       isMovieCollection = true
     }
   }
@@ -1001,7 +1080,9 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
     }
   }
 
-  // 3. TV series vs single movie
+  // 3. TV series vs single movie:
+  // Multi-file groups with distinct filenames that did NOT positively match a movie collection
+  // fall back to TV mode (single show folder), matching v1 cloudbridge's safe fallback.
   const isTV =
     strongEpisodes > 0 ||
     delimitedEpisodes >= 2 ||
@@ -1009,7 +1090,8 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
     dateStampedFiles >= 2 ||
     bareEpisodes >= 2 ||
     (bareEpisodes > 0 && isSeriesCue(hintTitle)) ||
-    (videos.length > 1 && isSeriesCue(hintTitle))
+    (videos.length > 1 && isSeriesCue(hintTitle)) ||
+    (videos.length >= 2 && distinctMovieKeys.size >= 2)
 
   let preferredYear = cleanedHintObj.year || fileYear
   if (!isTV && fileYear > 0 && distinctYears.size === 1) {
@@ -1177,6 +1259,61 @@ const MISMATCH_LATIN_STOPWORDS = new Set([
 
 export function hasCJKChar(s) {
   return /[\u4e00-\u9fff]/.test(String(s || ""))
+}
+
+const RE_OBFUSCATED_CJK_SYMBOL = /[\u4e00-\u9fff][@*#$%^&+=~\\/|·•\-_]+[\u4e00-\u9fffA-Za-z]/
+const RE_OBFUSCATED_CJK_PINYIN_SANDWICH = /[\u4e00-\u9fff][A-Za-z][\u4e00-\u9fff]/
+const RE_OBFUSCATED_CJK_TRAILING_PINYIN = /^[\u4e00-\u9fff]{1,6}(?:[-_@*#·•]?[A-Za-z][-_@*#·•]?[\u4e00-\u9fff]?){2,}$/
+
+export function isObfuscatedCjkTitle(raw) {
+  const s = String(raw || "").trim()
+  if (!s || !hasCJKChar(s)) return false
+  return (
+    RE_OBFUSCATED_CJK_SYMBOL.test(s) ||
+    RE_OBFUSCATED_CJK_PINYIN_SANDWICH.test(s) ||
+    RE_OBFUSCATED_CJK_TRAILING_PINYIN.test(s)
+  )
+}
+
+export function deobfuscateCjkText(raw) {
+  let s = String(raw || "").trim()
+  if (!s || !hasCJKChar(s)) return s
+  // Strip symbols & single-letter pinyin placeholders injected between CJK characters (e.g. "云@边有G小卖部" -> "云边有小卖部")
+  for (let i = 0; i < 6; i++) {
+    const next = s
+      .replace(/([\u4e00-\u9fff])[@*#$%^&+=~\\/|·•\-_]+([\u4e00-\u9fffA-Za-z])/g, "$1$2")
+      .replace(/([\u4e00-\u9fff])[A-Za-z]([\u4e00-\u9fff])/g, "$1$2")
+    if (next === s) break
+    s = next
+  }
+  return s.replace(/\s+/g, " ").trim()
+}
+
+function isOrderedSubsequence(sub, full) {
+  if (!sub || !full || sub.length > full.length) return false
+  let i = 0
+  for (let j = 0; j < full.length && i < sub.length; j++) {
+    if (sub[i] === full[j]) i += 1
+  }
+  return i === sub.length
+}
+
+// Detects anti-censorship obfuscated variants of a canonical CJK title,
+// e.g. "云@边有G小卖部" -> "云边有个小卖部", "新-W-女-W" -> "新闻女王".
+export function isObfuscatedVariantOf(candidateRaw, canonicalRaw) {
+  const candClean = cleanMediaTitle(candidateRaw).title || String(candidateRaw || "").trim()
+  const canonClean = cleanMediaTitle(canonicalRaw).title || String(canonicalRaw || "").trim()
+  if (!candClean || !canonClean || candClean === canonClean) return false
+  if (!isObfuscatedCjkTitle(candClean) || isObfuscatedCjkTitle(canonClean)) return false
+
+  const candCjk = candClean.replace(/[^\u4e00-\u9fff]/g, "")
+  const canonCjk = canonClean.replace(/[^\u4e00-\u9fff]/g, "")
+  if (candCjk.length < 2 || canonCjk.length < 2) return false
+  if (!isOrderedSubsequence(candCjk, canonCjk)) return false
+
+  const coverage = candCjk.length / canonCjk.length
+  const missing = canonCjk.length - candCjk.length
+  return coverage >= 0.5 && missing <= Math.max(2, Math.floor(canonCjk.length / 2))
 }
 
 export function hasSharedCJKBigram(a, b) {

@@ -1,10 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { DEFAULT_TG_CHANNELS, isVideoFilenameMismatch } from "../src/core.mjs"
-import { getGuangyaDownloadUrl, transferGuangyaShare } from "../src/providers/guangya.mjs"
+import {
+  DEFAULT_TG_CHANNELS,
+  deobfuscateCjkText,
+  isObfuscatedCjkTitle,
+  isObfuscatedVariantOf,
+  isVideoFilenameMismatch,
+  parseShareLink,
+  sanitizeManualCredential,
+} from "../src/core.mjs"
+import { getGuangyaDownloadUrl, transferGuangyaShare, verifyGuangyaToken } from "../src/providers/guangya.mjs"
 import { listPan115FilesRecursive, transferPan115Share } from "../src/providers/pan115.mjs"
 import { setQuarkCookieUpdater, transferQuarkShare } from "../src/providers/quark.mjs"
-import { searchCloudResources } from "../src/search.mjs"
+import { annotateObfuscatedTitles, keywordRelevanceScore, searchCloudResources } from "../src/search.mjs"
 
 function jsonResp(data, { ok = true, status = 200, setCookies = [] } = {}) {
   const raw = JSON.stringify(data)
@@ -607,6 +615,152 @@ test("Balanced per-drive early-stop does not starve Quark TG channels when Melos
     })
     assert.ok(fetchedChannels.includes("QukanMovie"), "Wave 2 must continue to QukanMovie even after 35 Melost 115 hits")
     assert.ok(res.items.some((it) => it.shareKey === "quark:qkfound88"))
+  } finally {
+    globalThis.host = savedHost
+  }
+})
+
+test("Obfuscated CJK titles (云@边有G小卖部), regex variants, share text title/hash pwd, and Guangya JSON credentials work cleanly", async () => {
+  // 1. Obfuscated CJK helpers
+  assert.equal(isObfuscatedCjkTitle("云@边有G小卖部"), true)
+  assert.equal(deobfuscateCjkText("云@边有G小卖部"), "云边有小卖部")
+  assert.equal(isObfuscatedVariantOf("云@边有G小卖部", "云边有个小卖部"), true)
+  assert.equal(isObfuscatedVariantOf("新-W-女-W", "新闻女王"), true)
+  assert.equal(isObfuscatedVariantOf("云边有个小卖部", "云边有个小卖部"), false)
+  assert.equal(isObfuscatedVariantOf("让子弹飞", "云边有个小卖部"), false)
+
+  // 2. Peer-based de-obfuscation on substring search ("小卖部") normalizes "云@边有G小卖部" -> "云边有个小卖部"
+  const peerItems = [
+    { shareKey: "115:yb1", title: "云边有个小卖部 (2024) 4K", cleanTitle: "云边有个小卖部", driveType: "115" },
+    { shareKey: "quark:yb2", title: "云@边有G小卖部 (2024) 4K", cleanTitle: "云@边有G小卖部", driveType: "quark" },
+  ]
+  annotateObfuscatedTitles(peerItems, "小卖部", null, [])
+  assert.equal(peerItems[1].cleanTitle, "云边有个小卖部")
+  assert.equal(peerItems[1].displayTitle, "云边有个小卖部")
+  assert.ok(peerItems[1].title.includes("云边有个小卖部"))
+
+  // 3. Fixed search regexes: no-space pinyin lead, embedded sequel digit, sequel range with 、/部+
+  assert.ok(keywordRelevanceScore({ title: "D大佛普拉斯 (2017) 1080P" }, "大佛普拉斯") >= 800)
+  assert.ok(keywordRelevanceScore({ title: "哪吒2之魔童闹海 (2025) 4K" }, "哪吒2") >= 800)
+  assert.ok(keywordRelevanceScore({ title: "沙丘 1、2 合集 4K" }, "沙丘2") >= 700)
+  assert.ok(keywordRelevanceScore({ title: "流浪地球 1部+2部 4K" }, "流浪地球2") >= 700)
+
+  // 4. Share text extracts 「title」 and #提取码 fragment
+  const parsedShare = parseShareLink("分享文件：「沙丘2 (2024)」 https://pan.quark.cn/s/abc12345#提取码:9xYz")
+  assert.equal(parsedShare?.provider, "quark")
+  assert.equal(parsedShare?.shareId, "abc12345")
+  assert.equal(parsedShare?.password, "9xYz")
+  assert.equal(parsedShare?.title, "沙丘2 (2024)")
+  assert.equal(parsedShare?.rawUrl, "https://pan.quark.cn/s/abc12345")
+
+  // 5. Guangya accepts pasted JSON credential blob
+  const rawJson = JSON.stringify({ accessToken: "gy_access_token_abcdef123456", refreshToken: "gy_rt_123456", clientId: "cid_custom" })
+  assert.equal(sanitizeManualCredential("guangya", rawJson), rawJson)
+  const savedHost = globalThis.host
+  let seenAuth = ""
+  let seenClientId = ""
+  globalThis.host = {
+    async fetch(url, opts = {}) {
+      seenAuth = opts?.headers?.Authorization || ""
+      seenClientId = opts?.headers?.["X-Client-Id"] || ""
+      return jsonResp({ id: "u_gy_json", nickname: "光鸭JSON用户" })
+    },
+  }
+  try {
+    const acc = await verifyGuangyaToken(rawJson)
+    assert.equal(acc.nickname, "光鸭JSON用户")
+    assert.equal(acc.clientId, "cid_custom")
+    assert.equal(seenAuth, "Bearer gy_access_token_abcdef123456")
+    assert.equal(seenClientId, "cid_custom")
+  } finally {
+    globalThis.host = savedHost
+  }
+})
+
+test("Archive and ISO unplayable sources (title-level and 115 snap-level) are completely excluded from search results", async () => {
+  const savedHost = globalThis.host
+  const cacheMap = new Map()
+  globalThis.host = {
+    cache: {
+      get: (k) => (cacheMap.has(k) ? { found: true, value: cacheMap.get(k) } : { found: false }),
+      put: (k, v) => cacheMap.set(k, v),
+    },
+    kv: { get: () => ({ found: false }), set() {}, delete() {} },
+    log: { info() {}, warn() {}, error() {} },
+    async fetch(reqOrBatch) {
+      const handleOne = async (req) => {
+        const url = typeof req === "string" ? req : String(req?.url || "")
+        const u = new URL(url)
+        if (u.hostname === "www.melost.cn") {
+          return jsonResp({
+            data: {
+              list: [
+                {
+                  disk_name: "云边有个小卖部 (2024) 4K",
+                  link: "https://pan.quark.cn/s/ybplayable1",
+                  files: ["云边有个小卖部.2024.2160p.mkv"],
+                  update_time: "2026-08-04 12:00:00",
+                },
+                {
+                  disk_name: "《带着小卖部到古代》(1)(1).zip",
+                  link: "https://pan.quark.cn/s/ybarchive2",
+                  files: ["dir:压缩包资源"],
+                  update_time: "2026-11-16 12:00:00",
+                },
+                {
+                  disk_name: "云边有个小卖部 (2024) BDISO 原盘",
+                  link: "https://pan.quark.cn/s/ybiso3",
+                  files: ["dir:原盘目录"],
+                  update_time: "2026-08-05 12:00:00",
+                },
+                {
+                  disk_name: "云边有个小卖部 (2024) 115资源",
+                  link: "https://115cdn.com/s/swarchive4?password=abcd",
+                  files: ["dir:115目录"],
+                  update_time: "2026-08-06 12:00:00",
+                },
+              ],
+            },
+          })
+        }
+        if (u.hostname === "drive-pc.quark.cn" && u.pathname.includes("/share/sharepage/token")) {
+          return jsonResp({ code: 0, data: { stoken: "st_ok", title: "云边有个小卖部" } })
+        }
+        if (u.hostname === "drive-pc.quark.cn" && u.pathname.includes("/share/sharepage/detail")) {
+          return jsonResp({
+            code: 0,
+            data: { list: [{ fid: "v1", file_name: "云边有个小卖部.2024.2160p.mkv", dir: false, size: 4e9 }] },
+          })
+        }
+        if (u.hostname === "webapi.115.com" && u.pathname === "/share/snap") {
+          return jsonResp({
+            state: true,
+            data: {
+              shareinfo: { share_title: "云边有个小卖部", share_state: 1, forbid_reason: "", have_vio_file: 0 },
+              list: [{ fid: "f_zip", n: "云边有个小卖部.rar", ico: "rar", s: 2e9 }],
+            },
+          })
+        }
+        return jsonResp({})
+      }
+      if (Array.isArray(reqOrBatch)) return Promise.all(reqOrBatch.map(handleOne))
+      return handleOne(reqOrBatch)
+    },
+  }
+
+  try {
+    const res = await searchCloudResources({
+      keyword: "小卖部",
+      enableMelost: true,
+      enableTelegram: false,
+      verifyShares: true,
+    })
+    assert.deepEqual(
+      res.items.map((i) => i.shareId),
+      ["ybplayable1"],
+      "title-level archive/ISO and 115 snap-detected archive shares must all be excluded"
+    )
+    assert.equal(res.items.some((i) => Boolean(i.warning)), false)
   } finally {
     globalThis.host = savedHost
   }

@@ -189,6 +189,25 @@ export function register(ctx) {
     return hit ? t(hit.short) : t(String(driveType || "网盘"))
   }
 
+  function runWithDelayToast(task, { loading, success, error, delay = 300 } = {}) {
+    if (typeof ctx.ui?.toast?.promise === "function") {
+      return ctx.ui.toast.promise(task, { loading, success, error, delay })
+    }
+    const resolveMsg = (v, arg) => (typeof v === "function" ? v(arg) : v)
+    return Promise.resolve(task).then(
+      (res) => {
+        const msg = resolveMsg(success, res)
+        if (msg) ctx.ui.toast.success(msg)
+        return res
+      },
+      (err) => {
+        const msg = resolveMsg(error, err)
+        if (msg) ctx.ui.toast.error(msg)
+        throw err
+      }
+    )
+  }
+
   function defaultQrPrompt(driveType) {
     const hit = DRIVE_LIST.find((d) => d.key === driveType)
     if (hit?.qrPrompt) return t(hit.qrPrompt)
@@ -455,16 +474,29 @@ export function register(ctx) {
     }
   }
 
+  function syncJobProgressValue(job) {
+    const raw = Number(job?.progress)
+    if (Number.isFinite(raw) && raw > 0) {
+      return Math.max(5, Math.min(99, Math.round(raw)))
+    }
+    return 5
+  }
+
   function applySyncJobSnapshot(provider, job) {
     if (!provider || !Object.prototype.hasOwnProperty.call(syncStates, provider)) return
     if (!job || (job.status !== "queued" && job.status !== "running")) {
       syncStates[provider] = null
       return
     }
+    const runId = String(job.id || "")
+    const prev = syncStates[provider]
+    const rawProgress = syncJobProgressValue(job)
+    const progress =
+      prev && prev.runId && prev.runId === runId ? Math.max(prev.progress, rawProgress) : rawProgress
     syncStates[provider] = {
-      runId: String(job.id || ""),
+      runId,
       status: String(job.status || "running"),
-      progress: jobProgressValue(job),
+      progress,
       message: String(job.message || ""),
       folderName: String(job.input?.folderName || ""),
     }
@@ -473,6 +505,7 @@ export function register(ctx) {
   function pollSyncJob(provider, runId) {
     if (!provider || !runId || disposed) return
     stopSyncPoller(provider)
+    let notifiedLibraryMidRun = false
     const tick = async () => {
       if (disposed) return
       try {
@@ -488,7 +521,7 @@ export function register(ctx) {
           stopSyncPoller(provider)
           syncStates[provider] = null
           const syncedFiles = Number(job.result?.syncedFiles || 0)
-          if (syncedFiles > 0) {
+          if (syncedFiles > 0 || job.result?.libraryEnsured) {
             ctx.media?.invalidateLibrary?.()
           }
           return
@@ -497,6 +530,10 @@ export function register(ctx) {
           stopSyncPoller(provider)
           syncStates[provider] = null
           return
+        }
+        if (!notifiedLibraryMidRun && job.checkpoint?.libraryEnsured) {
+          notifiedLibraryMidRun = true
+          ctx.media?.invalidateLibrary?.()
         }
         applySyncJobSnapshot(provider, job)
         activeSyncPollers.set(provider, setTimeout(tick, 1500))
@@ -1052,6 +1089,7 @@ export function register(ctx) {
                 else accountsState[provider] = { loggedIn: true, nickname: res.account?.nickname || "" }
                 qrData.value = null
                 qrStatus.value = ""
+                ctx.media?.invalidateLibrary?.()
                 ctx.ui.toast.success(t("{{drive}}网盘登录成功", { drive: driveShortLabel(provider) }))
                 if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
                   closeDialog()
@@ -1096,27 +1134,36 @@ export function register(ctx) {
           }
           manualSubmitting.value = true
           try {
-            const res = await ctx.plugin.invoke("importCookie", {
-              provider,
-              cookie: cleanVal,
-              token: cleanVal,
+            const task = ctx.plugin
+              .invoke("importCookie", {
+                provider,
+                cookie: cleanVal,
+                token: cleanVal,
+              })
+              .then((res) => {
+                if (!res || res.ok === false || res.error) {
+                  throw new Error(formatCredentialImportError(res?.error))
+                }
+                return res
+              })
+            const res = await runWithDelayToast(task, {
+              loading: t("正在登录{{drive}}…", { drive: driveLabel(provider) }),
+              success: t("{{drive}}登录成功", { drive: driveLabel(provider) }),
+              error: (err) => localizeBackendMessage(formatCredentialImportError(err), t),
+              delay: 300,
             })
-            if (!res || res.ok === false || res.error) {
-              ctx.ui.toast.error(localizeBackendMessage(formatCredentialImportError(res?.error), t))
-              return
-            }
             if (res?.accounts) syncAccounts(res.accounts)
             else accountsState[provider] = { loggedIn: true, nickname: res?.nickname || "" }
             manualCredential.value = ""
             showManual.value = false
             clearQrPoll()
-            ctx.ui.toast.success(t("{{drive}}登录成功", { drive: driveLabel(provider) }))
+            ctx.media?.invalidateLibrary?.()
             if (typeof options.onLoggedIn === "function" && provider === initialProvider) {
               closeDialog()
               options.onLoggedIn()
             }
-          } catch (err) {
-            ctx.ui.toast.error(localizeBackendMessage(formatCredentialImportError(err), t))
+          } catch {
+            // error toast already surfaced by runWithDelayToast
           } finally {
             manualSubmitting.value = false
           }
@@ -1126,16 +1173,24 @@ export function register(ctx) {
           if (actionBusy.value) return
           actionBusy.value = true
           try {
-            const res = await ctx.plugin.invoke("logoutAccount", { provider })
+            const res = await runWithDelayToast(
+              ctx.plugin.invoke("logoutAccount", { provider }),
+              {
+                loading: t("正在退出{{drive}}网盘…", { drive: driveShortLabel(provider) }),
+                success: t("已退出{{drive}}网盘", { drive: driveShortLabel(provider) }),
+                error: (err) => localizeBackendMessage(err?.message, t, "退出失败"),
+                delay: 300,
+              }
+            )
             stopSyncPoller(provider)
             syncStates[provider] = null
             showFolderPicker.value = false
             syncAccounts(res?.accounts)
             if (res?.activeSyncJobs) syncActiveSyncJobs(res.activeSyncJobs)
-            ctx.ui.toast.success(t("已退出{{drive}}网盘", { drive: driveShortLabel(provider) }))
+            ctx.media?.invalidateLibrary?.()
             void loadQr(provider)
-          } catch (err) {
-            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "退出失败"))
+          } catch {
+            // error toast already surfaced by runWithDelayToast
           } finally {
             actionBusy.value = false
           }
@@ -1145,11 +1200,18 @@ export function register(ctx) {
           if (actionBusy.value) return
           actionBusy.value = true
           try {
-            const res = await ctx.plugin.invoke("refreshAccounts", {})
+            const res = await runWithDelayToast(
+              ctx.plugin.invoke("refreshAccounts", {}),
+              {
+                loading: t("正在刷新账号状态…"),
+                success: t("账号与会员状态已刷新"),
+                error: (err) => localizeBackendMessage(err?.message, t, "刷新失败"),
+                delay: 300,
+              }
+            )
             syncAccounts(res?.accounts)
-            ctx.ui.toast.success(t("账号与会员状态已刷新"))
-          } catch (err) {
-            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "刷新失败"))
+          } catch {
+            // error toast already surfaced by runWithDelayToast
           } finally {
             actionBusy.value = false
           }
@@ -1237,12 +1299,6 @@ export function register(ctx) {
             applySyncJobSnapshot(provider, job)
             pollSyncJob(provider, String(job.id))
             closeFolderPicker()
-            closeDialog()
-            if (res?.existing) {
-              ctx.ui.toast.info(t("该网盘已有同步任务正在进行中"))
-            } else {
-              ctx.ui.toast.success(t("已开始同步「{{folder}}」", { folder: targetFolder.name }))
-            }
           } catch (err) {
             ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "同步影片失败"))
           } finally {
@@ -1639,6 +1695,27 @@ export function register(ctx) {
                           ])
                         : null,
                     ]),
+                    activeSync
+                      ? h("div", { class: "cloud-sync-strip", role: "status" }, [
+                          h(
+                            "span",
+                            {
+                              class: "cloud-sync-strip-text",
+                              title: localizeBackendMessage(activeSync.message, t) || undefined,
+                            },
+                            activeSync.folderName
+                              ? t("正在同步「{{folder}}」", { folder: activeSync.folderName })
+                              : t("正在同步网盘影片…")
+                          ),
+                          h("div", { class: "cloud-sync-strip-track", "aria-hidden": "true" }, [
+                            h("div", {
+                              class: "cloud-sync-strip-bar",
+                              style: { width: `${activeSync.progress}%` },
+                            }),
+                          ]),
+                          h("span", { class: "cloud-sync-strip-pct" }, `${activeSync.progress}%`),
+                        ])
+                      : null,
                   ]),
                 ]),
                 h("div", { class: "cloud-acc-footer" }, [

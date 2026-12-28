@@ -38,6 +38,8 @@ function createBackendHarness({ fetchImpl, fetch: fetchFn, resolveMetadataImpl }
   const cancelledJobIds = []
   let cancelledFlag = false
   let scanCount = 0
+  let ensureCalls = 0
+  let libraryExists = true
   let jobSeq = 0
 
   const sandbox = {
@@ -212,10 +214,12 @@ function createBackendHarness({ fetchImpl, fetch: fetchFn, resolveMetadataImpl }
         },
         library: {
           ensureAndScan() {
+            ensureCalls += 1
             scanCount += 1
-            return { id: 42 }
+            libraryExists = true
+            return { id: 42, name: "云盘影视", path: "/云盘影视", canManage: true }
           },
-          list: () => [{ id: 42, name: "云盘影视", path: "/云盘影视" }],
+          list: () => (libraryExists ? [{ id: 42, name: "云盘影视", path: "/云盘影视", canManage: true }] : []),
           scan() {
             scanCount += 1
           },
@@ -236,9 +240,15 @@ function createBackendHarness({ fetchImpl, fetch: fetchFn, resolveMetadataImpl }
     progressEvents,
     cancelledJobIds,
     getScanCount: () => scanCount,
+    getEnsureCount: () => ensureCalls,
     resetScanCount: () => {
       scanCount = 0
+      ensureCalls = 0
     },
+    setLibraryExists: (v) => {
+      libraryExists = Boolean(v)
+    },
+    isLibraryExists: () => libraryExists,
     setCancelled: (v) => {
       cancelledFlag = Boolean(v)
     },
@@ -408,7 +418,8 @@ test("syncFolder generates .strm read-only, deduplicates repeats, appends new TV
 
   h.kvUser.set("account:v2:quark", { cookie: "k=acctA", userId: "acctA", nickname: "用户A" })
 
-  // 1. Initial sync of /媒体
+  // 1. Initial sync of /媒体 when cloud library does not yet exist creates it immediately on the first written group
+  h.setLibraryExists(false)
   const res1 = await h.plugin.jobs.syncFolder.run({
     jobRunId: "sync-run-1",
     input: { provider: "quark", folderId: "dir_media", folderName: "媒体" },
@@ -417,8 +428,14 @@ test("syncFolder generates .strm read-only, deduplicates repeats, appends new TV
   assert.equal(res1.syncedFiles, 4)
   assert.equal(res1.skippedGroups, 0)
   assert.equal(res1.failedGroups, 0)
+  assert.equal(res1.libraryEnsured, true)
   assert.equal(metadataCalls, 0, "bulk folder sync must skip slow serial TMDB lookups and let host scanner scrape")
-  assert.equal(h.getScanCount(), 1, "must trigger library scan once for small batch")
+  assert.equal(h.isLibraryExists(), true, "must create cloud media library")
+  assert.equal(h.getEnsureCount(), 2, "must create library on first written group and rescan once after remaining files")
+  assert.ok(
+    h.progressEvents.some((ev) => ev?.checkpoint?.libraryEnsured === true),
+    "must report libraryEnsured checkpoint immediately so host UI refreshes library list mid-sync"
+  )
   assert.equal(
     calledPaths.some((p) => p.includes("/share/sharepage/save") || p.includes("/file/download")),
     false,
@@ -432,7 +449,7 @@ test("syncFolder generates .strm read-only, deduplicates repeats, appends new TV
   assert.ok(strmPaths.some((p) => p.includes("S01E02.strm")))
   assert.ok(strmPaths.some((p) => p.includes("让子弹飞 (2010)")))
 
-  // 2. Second sync with no changes skips everything without TMDB lookups or rescans
+  // 2. Second sync with no changes skips everything without TMDB lookups or rescans when library exists
   const prevMetadataCalls = metadataCalls
   h.resetScanCount()
   const res2 = await h.plugin.jobs.syncFolder.run({
@@ -442,10 +459,25 @@ test("syncFolder generates .strm read-only, deduplicates repeats, appends new TV
   assert.equal(res2.syncedGroups, 0)
   assert.equal(res2.syncedFiles, 0)
   assert.equal(res2.skippedGroups, 3)
+  assert.equal(res2.libraryEnsured, false)
   assert.equal(metadataCalls, prevMetadataCalls, "fully synced groups must skip TMDB lookup")
   assert.equal(h.getScanCount(), 0, "no new files means no extra scan")
 
+  // 2b. If user manually deleted the cloud media library, re-syncing the same folder must recreate & scan it even when all .strm already exist
+  h.setLibraryExists(false)
+  h.resetScanCount()
+  const res2b = await h.plugin.jobs.syncFolder.run({
+    jobRunId: "sync-run-2b",
+    input: { provider: "quark", folderId: "dir_media", folderName: "媒体" },
+  })
+  assert.equal(res2b.syncedFiles, 0)
+  assert.equal(res2b.skippedGroups, 3)
+  assert.equal(res2b.libraryEnsured, true)
+  assert.equal(h.getEnsureCount(), 1, "syncFolder must recreate missing cloud media library for existing synced .strm")
+  assert.equal(h.isLibraryExists(), true)
+
   // 3. Incremental episode addition appends only S01E03 without overwriting S01E01/S01E02
+  h.resetScanCount()
   tvEpisodeFiles = [
     ...tvEpisodeFiles,
     { dir: false, fid: "fid_ep3", file_name: "Dune.Prophecy.S01E03.mkv", size: 820_000_000 },
@@ -467,17 +499,21 @@ test("syncFolder generates .strm read-only, deduplicates repeats, appends new TV
     /夸克网盘中的同步文件已被删除，请重新同步目录后再播放/
   )
 
-  // 5. Logout cancels active sync jobs and hides synced .strm; logging back in restores them
+  // 5. Deleting library -> logout hides .strm without recreating library -> re-login restores .strm AND recreates deleted library
   const activeSync = await h.plugin.actions.startFolderSync({
     provider: "quark",
     folderId: "dir_media",
     folderName: "媒体",
   })
+  h.setLibraryExists(false)
+  h.resetScanCount()
   await h.plugin.actions.logoutAccount({ provider: "quark" })
   assert.ok(h.cancelledJobIds.includes(activeSync.job.id))
   assert.equal(h.fsTree.size, 0, "logout must hide synced .strm files")
+  assert.equal(h.getEnsureCount(), 0, "logout must not recreate a deleted media library")
+  assert.equal(h.isLibraryExists(), false)
 
-  // Re-login same account restores synced .strm files
+  // Re-login same account restores synced .strm files AND recreates the deleted media library
   const restoreHarness = h
   const origFetch = restoreHarness.plugin
   assert.ok(origFetch)
@@ -494,9 +530,13 @@ test("syncFolder generates .strm read-only, deduplicates repeats, appends new TV
     },
   })
   for (const [k, v] of h.kvUser.entries()) h2.kvUser.set(k, structuredClone(v))
+  h2.setLibraryExists(false)
+  h2.resetScanCount()
   const relogin = await h2.plugin.actions.importCookie({ provider: "quark", cookie: "k=acctA" })
   assert.equal(relogin.ok, true)
   assert.equal(h2.fsTree.size, 5, "re-logging in same account must restore synced .strm files")
+  assert.equal(h2.getEnsureCount(), 1, "restoring synced .strm on login must recreate missing cloud media library")
+  assert.equal(h2.isLibraryExists(), true)
 
   // 6. Cancellation stops job cleanly without scanning
   h.kvUser.set("account:v2:quark", { cookie: "k=acctA", userId: "acctA", nickname: "用户A" })
@@ -742,27 +782,27 @@ test("account dialog folder picker browses folders, disables root sync, starts s
   confirmBtn = findNodes(tree, (n) => n.type?.name === "Button" && nodeText(n) === "同步当前目录")[0]
   assert.equal(confirmBtn.props.disabled, false)
 
-  // Start sync -> closes the account dialog, toasts start notice once, and disables sync button without rendering an in-dialog progress banner
+  // Start sync -> returns to the account view (without closing dialog or popping toast) and shows the compact progress strip
   await confirmBtn.props.onClick()
-  assert.equal(dialogClosedCount, 1, "starting folder sync should close the account dialog")
-  assert.deepEqual(toasts, [["success", "已开始同步「电影」"]])
+  assert.equal(dialogClosedCount, 0, "starting folder sync should return to account view instead of closing dialog")
+  assert.equal(toasts.length, 0, "starting folder sync should show inline progress without popping a toast")
   tree = render()
-  assert.equal(
-    findNodes(tree, (n) => n.props?.class === "cloud-sync-banner").length,
-    0,
-    "account dialog must not render an inline sync progress banner"
-  )
+  const strip = findNodes(tree, (n) => n.props?.class === "cloud-sync-strip")[0]
+  assert.ok(strip, "account dialog should show a compact sync progress strip while Stage 1 is running")
+  assert.ok(nodeText(strip).includes("正在同步「电影」"))
+  assert.ok(nodeText(strip).includes("25%"))
   const syncingBtn = findNodes(tree, (n) => n.type?.name === "Button" && nodeText(n) === "同步影片中…")[0]
   assert.ok(syncingBtn && syncingBtn.props.disabled === true, "account dialog sync button should show disabled 同步影片中… while running")
   assert.ok(
     invoked.some(([act, p]) => act === "startFolderSync" && p.provider === "quark" && p.folderId === "f_movies")
   )
 
-  // Wait for poller to observe done status -> silently invalidates library and re-enables button without extra toasts
+  // Wait for poller to observe done status -> clears progress strip, silently invalidates library, and re-enables button without extra toasts
   await new Promise((r) => setTimeout(r, 1150))
   assert.equal(invalidated, 1)
-  assert.equal(toasts.length, 1, "only the single start toast should be shown")
+  assert.equal(toasts.length, 0, "no extra toasts should be shown")
   tree = render()
+  assert.equal(findNodes(tree, (n) => n.props?.class === "cloud-sync-strip").length, 0)
   const doneSyncBtn = findNodes(tree, (n) => n.type?.name === "Button" && nodeText(n) === "同步影片")[0]
   assert.ok(doneSyncBtn && doneSyncBtn.props.disabled === false)
 

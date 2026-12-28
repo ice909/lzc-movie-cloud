@@ -5665,19 +5665,25 @@ function removeEmptyParents(relPath, baseDir) {
     dir = dir.split("/").slice(0, -1).join("/");
   }
 }
-function scanCoveringLibrary(settings) {
+function findCoveringCloudLibrary(settings) {
+  if (typeof host.ext?.library?.list !== "function") return null;
   const libs = host.ext.library.list() || [];
   const targetPath = normalizeLibDirPath(settings.strmBaseDir);
-  const covering = libs.filter((l) => l?.id && isSameOrAncestorPath(l.path || "", targetPath)).sort((a, b) => String(b.path || "").length - String(a.path || "").length)[0];
+  return libs.filter((l) => l?.id && l.canManage !== false && isSameOrAncestorPath(l.path || "", targetPath)).sort((a, b) => String(b.path || "").length - String(a.path || "").length)[0] || null;
+}
+function scanCoveringLibrary(settings) {
+  const covering = findCoveringCloudLibrary(settings);
   if (!covering) return null;
   host.ext.library.scan(Number(covering.id));
   return covering;
 }
-function triggerCloudLibraryRescan(settings) {
+function triggerCloudLibraryRescan(settings, { createIfMissing = false } = {}) {
   try {
-    return Boolean(scanCoveringLibrary(settings));
+    const scanned = scanCoveringLibrary(settings);
+    if (scanned) return true;
   } catch {
   }
+  if (!createIfMissing) return false;
   try {
     return Boolean(ensureAndScanCloudLibrary(settings));
   } catch (err) {
@@ -5853,7 +5859,7 @@ function reconcileProviderAccountVisibility(provider, prevAccount, nextAccount) 
   }
   let scanned = false;
   if (hiddenFiles > 0 || restoredFiles > 0) {
-    scanned = triggerCloudLibraryRescan(settings);
+    scanned = triggerCloudLibraryRescan(settings, { createIfMissing: restoredFiles > 0 });
   }
   return { hiddenFiles, restoredFiles, scanned };
 }
@@ -6420,11 +6426,18 @@ var backend_default = {
           if (host.context?.isCancelled?.()) throw new Error("任务已取消");
         };
         let currentCheckpoint = resume && typeof resume === "object" ? { ...resume } : { stage: "init" };
+        let lastProgress = 0;
         const report = (progress, message, checkpointPatch = null) => {
+          const safeProgress = Math.max(lastProgress, Math.min(100, Math.round(Number(progress) || 0)));
+          lastProgress = safeProgress;
           if (checkpointPatch && typeof checkpointPatch === "object") {
             currentCheckpoint = { ...currentCheckpoint, ...checkpointPatch };
           }
-          host.jobs.reportProgress(jobRunId, { progress, message, checkpoint: currentCheckpoint });
+          host.jobs.reportProgress(jobRunId, {
+            progress: safeProgress,
+            message,
+            checkpoint: currentCheckpoint
+          });
         };
         const provider = String(input?.provider || "").trim();
         const folderId = String(input?.folderId || "").trim();
@@ -6469,6 +6482,8 @@ var backend_default = {
         let skippedGroups = 0;
         let failedGroups = 0;
         let filesSinceLastScan = 0;
+        let libraryEnsured = false;
+        const hadCoveringLibrary = Boolean(findCoveringCloudLibrary(settings));
         const writeOptions = {
           skipExistingFids: existingFids,
           existingPathByFid,
@@ -6537,10 +6552,18 @@ var backend_default = {
               saveTransferredRecord(savedRec);
               recordsById.set(recId, savedRec);
               filesSinceLastScan += writeOutcome.writtenFiles.length;
-              if (filesSinceLastScan >= 25) {
+              const shouldCreateLibraryImmediately = !hadCoveringLibrary && !libraryEnsured;
+              if (shouldCreateLibraryImmediately || filesSinceLastScan >= 25) {
                 filesSinceLastScan = 0;
                 try {
-                  ensureAndScanCloudLibrary(settings);
+                  if (ensureAndScanCloudLibrary(settings)) {
+                    libraryEnsured = true;
+                    if (shouldCreateLibraryImmediately) {
+                      report(pct, `正在同步 (${i + 1}/${groups.length})：${group.title}`, {
+                        libraryEnsured: true
+                      });
+                    }
+                  }
                 } catch (err) {
                   host.log.warn("syncFolder: incremental ensureAndScan failed", {
                     error: String(err?.message || err)
@@ -6563,7 +6586,8 @@ var backend_default = {
             });
           }
         }
-        if (filesSinceLastScan > 0) {
+        const missingCoveringLibrary = skippedGroups > 0 && !findCoveringCloudLibrary(settings);
+        if (filesSinceLastScan > 0 || missingCoveringLibrary) {
           report(95, "正在触发媒体库扫描入库…", {
             stage: "scanning_library",
             syncedGroups,
@@ -6571,7 +6595,9 @@ var backend_default = {
             skippedGroups
           });
           try {
-            ensureAndScanCloudLibrary(settings);
+            if (ensureAndScanCloudLibrary(settings)) {
+              libraryEnsured = true;
+            }
           } catch (err) {
             host.log.warn("syncFolder: ensureAndScan failed", {
               error: String(err?.message || err)
@@ -6586,6 +6612,7 @@ var backend_default = {
           syncedFiles,
           skippedGroups,
           failedGroups,
+          libraryEnsured,
           truncated
         };
         const finalMsg = syncedFiles > 0 ? `已同步 ${syncedGroups} 部影片（${syncedFiles} 个文件），正在后台入库` : skippedGroups > 0 ? `所选目录中的 ${skippedGroups} 部影片均已同步` : "在所选目录中未找到可同步的视频文件";

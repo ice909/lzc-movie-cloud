@@ -384,9 +384,9 @@ test("disk reconciliation prunes host-deleted zombies, protects re-transferred f
   assert.ok(imported.updatedAt > 1_700_000_000_000)
   assert.equal(kvUser.has("account:v2:quark"), true)
 
-  // Removed legacy folder sync / workspace actions must not be exposed
-  assert.equal(plugin.actions.listRemoteFolders, undefined)
-  assert.equal(plugin.actions.startFolderSync, undefined)
+  // Folder sync actions are exposed; removed workspace mutation actions remain unexposed
+  assert.equal(typeof plugin.actions.listRemoteFolders, "function")
+  assert.equal(typeof plugin.actions.startFolderSync, "function")
   assert.equal(plugin.actions.deleteTransferred, undefined)
   assert.equal(plugin.actions.renameTransferred, undefined)
 

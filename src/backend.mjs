@@ -31,6 +31,8 @@ import {
 } from "./core.mjs"
 import {
   getGuangyaDownloadUrl,
+  listGuangyaDir,
+  listGuangyaFolders,
   listGuangyaVideosRecursive,
   pollGuangyaQRLogin,
   startGuangyaQRLogin,
@@ -41,6 +43,8 @@ import {
   classifyPan115NonVideoError,
   getPan115DownloadUrl,
   listPan115FilesRecursive,
+  listPan115Folders,
+  pan115ListDir,
   pollPan115QRLogin,
   startPan115QRLogin,
   transferPan115Share,
@@ -48,6 +52,8 @@ import {
 } from "./providers/pan115.mjs"
 import {
   getQuarkDownloadUrl,
+  listQuarkDirEntries,
+  listQuarkFolders,
   listQuarkVideosRecursive,
   pollQuarkQRLogin,
   setQuarkCookieUpdater,
@@ -993,7 +999,42 @@ function ensureUniqueVariantTarget(baseArgs, usedPaths) {
   return target
 }
 
-function writeStrmEntry(provider, settings, { mediaType, title, year, tmdbId, season, episode, video, variantLabel = "", usedPaths = null }) {
+function writeStrmEntry(
+  provider,
+  settings,
+  {
+    mediaType,
+    title,
+    year,
+    tmdbId,
+    season,
+    episode,
+    video,
+    variantLabel = "",
+    usedPaths = null,
+    skipExistingFids = null,
+    existingPathByFid = null,
+  }
+) {
+  const fidKey = String(video?.fid || "").trim()
+  if (fidKey && skipExistingFids?.has(fidKey)) {
+    const knownPath = existingPathByFid?.get(fidKey)
+    if (knownPath) usedPaths?.add(knownPath)
+    const predicted = buildStrmTarget({
+      baseDir: settings.strmBaseDir,
+      provider,
+      mediaType,
+      title,
+      year,
+      tmdbId,
+      season,
+      episode,
+      originalFilename: video.filename,
+      variantLabel,
+    })
+    if (predicted?.path) usedPaths?.add(predicted.path)
+    return null
+  }
   const target = ensureUniqueVariantTarget(
     {
       baseDir: settings.strmBaseDir,
@@ -1024,7 +1065,20 @@ function writeStrmEntry(provider, settings, { mediaType, title, year, tmdbId, se
   }
 }
 
-function writeMovieCollection(provider, settings, shareTitle, cleanedHint, videos, checkCancelled, usedPaths, onFileWritten) {
+function writeMovieCollection(
+  provider,
+  settings,
+  shareTitle,
+  cleanedHint,
+  videos,
+  checkCancelled,
+  usedPaths,
+  onFileWritten,
+  options = null
+) {
+  const skipExistingFids = options?.skipExistingFids || null
+  const existingPathByFid = options?.existingPathByFid || null
+  const skipTmdbLookup = Boolean(options?.skipTmdbLookup)
   const entries = videos.map((v) => {
     const mv = extractMovieIdentityForVideo(v)
     return { video: v, primaryTitle: mv.title, year: mv.year }
@@ -1038,6 +1092,19 @@ function writeMovieCollection(provider, settings, shareTitle, cleanedHint, video
     return naturalCompare(a.video.filename, b.video.filename)
   })
 
+  // When incrementally syncing a flat movie folder, avoid redundant TMDB lookups for
+  // movies whose files are already fully present locally.
+  let activeLookupKeys = null
+  if (skipExistingFids && skipExistingFids.size > 0) {
+    activeLookupKeys = new Set()
+    for (const entry of entries) {
+      const fidKey = String(entry.video?.fid || "").trim()
+      if (!fidKey || !skipExistingFids.has(fidKey)) {
+        activeLookupKeys.add(`${entry.primaryTitle.toLowerCase()}|${entry.year}`)
+      }
+    }
+  }
+
   const lookupCache = new Map()
   const resolvedEntries = []
   let firstMeta = null
@@ -1045,13 +1112,23 @@ function writeMovieCollection(provider, settings, shareTitle, cleanedHint, video
   for (const entry of entries) {
     checkCancelled()
     const key = `${entry.primaryTitle.toLowerCase()}|${entry.year}`
+    if (activeLookupKeys && !activeLookupKeys.has(key)) {
+      continue
+    }
     let meta = lookupCache.get(key)
     if (!meta) {
-      meta = resolveTmdbMetadata({
-        rawTitle: entry.primaryTitle || cleanedHint || shareTitle,
-        year: entry.year,
-        kind: "movie",
-      })
+      meta = skipTmdbLookup
+        ? {
+            title: entry.primaryTitle || cleanedHint || shareTitle,
+            year: entry.year,
+            tmdbId: 0,
+            mediaType: "movie",
+          }
+        : resolveTmdbMetadata({
+            rawTitle: entry.primaryTitle || cleanedHint || shareTitle,
+            year: entry.year,
+            kind: "movie",
+          })
       lookupCache.set(key, meta)
     }
     if (!firstMeta) firstMeta = meta
@@ -1089,9 +1166,13 @@ function writeMovieCollection(provider, settings, shareTitle, cleanedHint, video
       video: entry.video,
       variantLabel: variantByIdx[i],
       usedPaths,
+      skipExistingFids,
+      existingPathByFid,
     })
-    writtenFiles.push(written)
-    onFileWritten?.(written)
+    if (written) {
+      writtenFiles.push(written)
+      onFileWritten?.(written)
+    }
   }
 
   return {
@@ -1103,13 +1184,38 @@ function writeMovieCollection(provider, settings, shareTitle, cleanedHint, video
   }
 }
 
-function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle, preferredYear, videos, checkCancelled, usedPaths, onFileWritten) {
-  const meta = resolveTmdbMetadata({
-    rawTitle: hintTitle,
-    year: preferredYear,
-    kind: mode === "tv" ? "tv" : "movie",
-    fallbackTitle: fallbackFileTitle,
-  })
+function writeSingleGroup(
+  provider,
+  settings,
+  mode,
+  hintTitle,
+  fallbackFileTitle,
+  preferredYear,
+  videos,
+  checkCancelled,
+  usedPaths,
+  onFileWritten,
+  options = null
+) {
+  const skipExistingFids = options?.skipExistingFids || null
+  const existingPathByFid = options?.existingPathByFid || null
+  const skipTmdbLookup = Boolean(options?.skipTmdbLookup)
+  const meta = skipTmdbLookup
+    ? (() => {
+        const cleaned = cleanMediaTitle(hintTitle)
+        return {
+          title: cleaned.title || String(hintTitle || "").trim(),
+          year: preferredYear || cleaned.year || 0,
+          tmdbId: 0,
+          mediaType: mode === "tv" ? "tv" : "movie",
+        }
+      })()
+    : resolveTmdbMetadata({
+        rawTitle: hintTitle,
+        year: preferredYear,
+        kind: mode === "tv" ? "tv" : "movie",
+        fallbackTitle: fallbackFileTitle,
+      })
 
   const ordered = [...videos]
   if (mode === "tv") {
@@ -1172,9 +1278,13 @@ function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle
       video: v,
       variantLabel: variantLabels[i],
       usedPaths,
+      skipExistingFids,
+      existingPathByFid,
     })
-    writtenFiles.push(written)
-    onFileWritten?.(written)
+    if (written) {
+      writtenFiles.push(written)
+      onFileWritten?.(written)
+    }
   }
 
   return {
@@ -1186,11 +1296,42 @@ function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle
   }
 }
 
-function writeClassifiedVideosGroup(provider, settings, shareTitle, videos, checkCancelled, usedPaths, onFileWritten) {
+function writeClassifiedVideosGroup(
+  provider,
+  settings,
+  shareTitle,
+  videos,
+  checkCancelled,
+  usedPaths,
+  onFileWritten,
+  options = null
+) {
   const classified = classifyTransferVideos(shareTitle, videos)
   if (classified.mode === "mixed") {
-    const mvOut = writeMovieCollection(provider, settings, shareTitle, classified.cleanedHint, classified.movieVideos, checkCancelled, usedPaths, onFileWritten)
-    const tvOut = writeSingleGroup(provider, settings, "tv", classified.tvHint || classified.cleanedHint || shareTitle, "", 0, classified.tvVideos, checkCancelled, usedPaths, onFileWritten)
+    const mvOut = writeMovieCollection(
+      provider,
+      settings,
+      shareTitle,
+      classified.cleanedHint,
+      classified.movieVideos,
+      checkCancelled,
+      usedPaths,
+      onFileWritten,
+      options
+    )
+    const tvOut = writeSingleGroup(
+      provider,
+      settings,
+      "tv",
+      classified.tvHint || classified.cleanedHint || shareTitle,
+      "",
+      0,
+      classified.tvVideos,
+      checkCancelled,
+      usedPaths,
+      onFileWritten,
+      options
+    )
     return {
       writtenFiles: [...mvOut.writtenFiles, ...tvOut.writtenFiles],
       title: classified.cleanedHint || mvOut.title || shareTitle,
@@ -1200,7 +1341,17 @@ function writeClassifiedVideosGroup(provider, settings, shareTitle, videos, chec
     }
   }
   if (classified.mode === "movie_collection") {
-    return writeMovieCollection(provider, settings, shareTitle, classified.cleanedHint, classified.videos, checkCancelled, usedPaths, onFileWritten)
+    return writeMovieCollection(
+      provider,
+      settings,
+      shareTitle,
+      classified.cleanedHint,
+      classified.videos,
+      checkCancelled,
+      usedPaths,
+      onFileWritten,
+      options
+    )
   }
   return writeSingleGroup(
     provider,
@@ -1212,7 +1363,8 @@ function writeClassifiedVideosGroup(provider, settings, shareTitle, videos, chec
     classified.videos,
     checkCancelled,
     usedPaths,
-    onFileWritten
+    onFileWritten,
+    options
   )
 }
 
@@ -1495,6 +1647,323 @@ function listActiveTransferJobs() {
   } catch {
     return []
   }
+}
+
+function listActiveSyncJobs() {
+  try {
+    return (host.jobs.list({ jobId: "syncFolder", limit: 20 }) || []).filter(
+      (j) => j.status === "queued" || j.status === "running"
+    )
+  } catch {
+    return []
+  }
+}
+
+function cancelProviderSyncJobs(provider) {
+  if (!provider || typeof host.jobs?.cancel !== "function") return
+  for (const job of listActiveSyncJobs()) {
+    if (String(job?.input?.provider || "") === provider && job?.id) {
+      try {
+        host.jobs.cancel(job.id)
+      } catch {
+        // best-effort cancel on logout/account switch
+      }
+    }
+  }
+}
+
+const SYNC_MAX_DEPTH = 5
+const SYNC_MAX_VIDEOS = 2000
+
+function isProviderRootFolder(provider, folderId) {
+  const id = String(folderId || "").trim()
+  if (!id) return true
+  if ((provider === "quark" || provider === "115") && id === "0") return true
+  return false
+}
+
+function requireLoggedInAccount(provider) {
+  if (!isSupportedProvider(provider)) {
+    throw new Error(`不支持的网盘类型: ${provider}`)
+  }
+  const account = getProviderAccount(provider)
+  if (!account || (!account.cookie && !account.accessToken && !account.refreshToken)) {
+    const err = new Error(`请先登录 ${providerLabel(provider)}`)
+    err.code = "AUTH_REQUIRED"
+    throw err
+  }
+  return account
+}
+
+function persistGuangyaTokenIfRefreshed(account, prevToken, prevRefresh) {
+  if (
+    account &&
+    (account.accessToken !== prevToken || account.refreshToken !== prevRefresh)
+  ) {
+    patchAccount("guangya", {
+      accessToken: account.accessToken,
+      refreshToken: account.refreshToken,
+      updatedAt: account.updatedAt || Date.now(),
+    })
+  }
+}
+
+async function listProviderRemoteFolders(provider, account, parentId = "", preferredName = "") {
+  const pid = String(parentId || "").trim()
+  if (provider === "quark") {
+    return listQuarkFolders(account, pid || "0", preferredName)
+  }
+  if (provider === "115") {
+    return listPan115Folders(account, pid || "0", preferredName)
+  }
+  if (provider === "guangya") {
+    const prevToken = account.accessToken
+    const prevRefresh = account.refreshToken
+    const folders = await listGuangyaFolders(account, pid, preferredName)
+    persistGuangyaTokenIfRefreshed(account, prevToken, prevRefresh)
+    return folders
+  }
+  throw new Error(`不支持的网盘类型: ${provider}`)
+}
+
+async function listProviderDirectEntries(provider, account, folderId) {
+  if (provider === "quark") {
+    const rows = await listQuarkDirEntries(account.cookie, folderId)
+    return rows.map((row) => ({
+      dir: Boolean(row?.dir),
+      id: String(row?.fid || ""),
+      playId: String(row?.fid || ""),
+      name: String(row?.file_name || ""),
+      size: Number(row?.size || 0),
+    }))
+  }
+  if (provider === "115") {
+    const rows = await pan115ListDir(account.cookie, folderId)
+    return rows.map((row) => ({
+      dir: Boolean(row?.dir),
+      id: String(row?.dir ? row.cid : row.fid || ""),
+      playId: String(row?.pc || ""),
+      name: String(row?.name || ""),
+      size: Number(row?.size || 0),
+    }))
+  }
+  if (provider === "guangya") {
+    const prevToken = account.accessToken
+    const prevRefresh = account.refreshToken
+    const rows = await listGuangyaDir(account, folderId)
+    persistGuangyaTokenIfRefreshed(account, prevToken, prevRefresh)
+    return rows.map((row) => ({
+      dir: Boolean(row?.isDir),
+      id: String(row?.fileId || ""),
+      playId: String(row?.fileId || ""),
+      name: String(row?.fileName || ""),
+      size: Number(row?.size || 0),
+    }))
+  }
+  throw new Error(`不支持的网盘类型: ${provider}`)
+}
+
+function shortStableHash(text) {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  const s = String(text || "")
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    h1 = Math.imul(h1 ^ code, 0x01000193)
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b)
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
+}
+
+function syncGroupRecordId(provider, folderId, groupKey) {
+  return `sync:${provider}:${shortStableHash(`${folderId}|${groupKey}`)}`
+}
+
+async function collectProviderSubtreeVideos(
+  provider,
+  account,
+  startDirId,
+  maxDepth,
+  budget,
+  seenFids,
+  visitedDirs,
+  checkCancelled
+) {
+  const rawVideos = []
+  const queue = [{ id: startDirId, relDir: "", depth: 1 }]
+  visitedDirs.add(startDirId)
+
+  while (queue.length > 0 && budget.remaining > 0) {
+    checkCancelled()
+    const current = queue.shift()
+    const latestAcc = getProviderAccount(provider) || account
+    const entries = await listProviderDirectEntries(provider, latestAcc, current.id)
+    for (const entry of entries) {
+      if (!entry.name) continue
+      if (entry.dir) {
+        if (current.depth < maxDepth && entry.id && !visitedDirs.has(entry.id)) {
+          visitedDirs.add(entry.id)
+          queue.push({
+            id: entry.id,
+            relDir: current.relDir ? `${current.relDir}/${entry.name}` : entry.name,
+            depth: current.depth + 1,
+          })
+        }
+      } else if (entry.playId && isVideoFilename(entry.name)) {
+        if (seenFids.has(entry.playId)) continue
+        seenFids.add(entry.playId)
+        rawVideos.push({
+          fid: entry.playId,
+          filename: entry.name,
+          size: Number(entry.size || 0),
+          relDir: current.relDir,
+        })
+        budget.remaining -= 1
+        if (budget.remaining <= 0) break
+      }
+    }
+  }
+
+  return filterVideoFiles(rawVideos)
+}
+
+async function scanSyncFolderGroups(provider, account, folderId, folderName, checkCancelled, report) {
+  const rootEntries = await listProviderDirectEntries(provider, account, folderId)
+  const dirs = rootEntries
+    .filter((e) => e.dir && e.id && e.id !== folderId && e.name)
+    .sort((a, b) => naturalCompare(a.name, b.name))
+  const directFiles = rootEntries
+    .filter((e) => !e.dir && e.playId && isVideoFilename(e.name))
+    .sort((a, b) => naturalCompare(a.name, b.name))
+
+  const budget = { remaining: SYNC_MAX_VIDEOS }
+  const seenFids = new Set()
+  const visitedDirs = new Set([folderId])
+  const groups = []
+
+  for (let i = 0; i < dirs.length && budget.remaining > 0; i++) {
+    checkCancelled()
+    const dir = dirs[i]
+    const scanPct = 8 + Math.round(((i + 1) / Math.max(1, dirs.length)) * 27)
+    report(scanPct, `正在扫描目录 (${i + 1}/${dirs.length})：${dir.name}`, {
+      stage: "scanning_remote",
+      scannedDirs: i + 1,
+      totalDirs: dirs.length,
+    })
+    let videos = []
+    try {
+      videos = await collectProviderSubtreeVideos(
+        provider,
+        account,
+        dir.id,
+        SYNC_MAX_DEPTH,
+        budget,
+        seenFids,
+        visitedDirs,
+        checkCancelled
+      )
+    } catch (err) {
+      if (host.context?.isCancelled?.() || String(err?.message || "").includes("任务已取消")) {
+        throw err
+      }
+      host.log.warn("syncFolder: scan subdir failed", {
+        provider,
+        folderId: dir.id,
+        name: dir.name,
+        error: String(err?.message || err),
+      })
+      continue
+    }
+    if (videos.length > 0) {
+      groups.push({
+        groupKey: `dir:${dir.id}`,
+        title: stripShareHashSuffix(dir.name) || dir.name,
+        videos,
+      })
+    }
+  }
+
+  if (directFiles.length > 0 && budget.remaining > 0) {
+    const directVideos = []
+    for (const file of directFiles) {
+      if (seenFids.has(file.playId)) continue
+      seenFids.add(file.playId)
+      directVideos.push({
+        fid: file.playId,
+        filename: file.name,
+        size: Number(file.size || 0),
+        relDir: "",
+      })
+      budget.remaining -= 1
+      if (budget.remaining <= 0) break
+    }
+    const filteredDirect = filterVideoFiles(directVideos)
+    if (filteredDirect.length > 0) {
+      const singleIdentity =
+        filteredDirect.length === 1 ? extractMovieIdentityForVideo(filteredDirect[0]) : null
+      const singleEp =
+        filteredDirect.length === 1
+          ? extractSeasonEpisodeClassified(filteredDirect[0].filename, "")
+          : null
+      const useSingleFileTitle = Boolean(
+        singleIdentity?.title && !(singleEp && singleEp.episode > 0)
+      )
+      const fallbackTitle = useSingleFileTitle
+        ? fileStem(filteredDirect[0].filename)
+        : stripShareHashSuffix(folderName) ||
+          folderName ||
+          fileStem(filteredDirect[0].filename) ||
+          "未命名影片"
+      groups.push({
+        groupKey: `direct:${folderId}`,
+        title: fallbackTitle,
+        videos: filteredDirect,
+      })
+    }
+  }
+
+  return { groups, truncated: budget.remaining <= 0 }
+}
+
+function collectExistingProviderSyncState(provider, settings) {
+  const existingFids = new Set()
+  const existingPathByFid = new Map()
+  const usedPaths = new Set()
+  const recordsById = new Map()
+
+  const reconciled = getReconciledTransferredList(settings)
+  for (const rec of reconciled) {
+    if (rec?.id && String(rec.provider || "") === provider && !rec.fromDiskScan) {
+      recordsById.set(String(rec.id), rec)
+    }
+    for (const f of Array.isArray(rec?.files) ? rec.files : []) {
+      const rel = normalizeRelPath(f?.strmPath)
+      if (rel) usedPaths.add(rel)
+      if (String(rec?.provider || "") === provider) {
+        const fid = String(f?.fid || "").trim()
+        if (fid) {
+          existingFids.add(fid)
+          if (rel && !existingPathByFid.has(fid)) existingPathByFid.set(fid, rel)
+        }
+      }
+    }
+  }
+  return { existingFids, existingPathByFid, usedPaths, recordsById }
+}
+
+function mergeSyncRecordFiles(existingFiles, newFiles) {
+  const out = []
+  const seen = new Set()
+  for (const list of [existingFiles, newFiles]) {
+    for (const f of Array.isArray(list) ? list : []) {
+      if (!f) continue
+      const key = `${String(f.fid || "")}|${normalizeRelPath(f.strmPath)}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(f)
+    }
+  }
+  return out
 }
 
 function resolveExternalSearchKeyword(rawKeyword) {
@@ -1842,7 +2311,66 @@ export default {
       return {
         accounts: getAccountStatuses(),
         activeJobs: listActiveTransferJobs(),
+        activeSyncJobs: listActiveSyncJobs(),
       }
+    },
+
+    async listRemoteFolders(payload) {
+      const provider = String(payload?.provider || "").trim()
+      const parentId = String(payload?.parentId || "").trim()
+      const account = requireLoggedInAccount(provider)
+      const settings = normalizeSettings(host.settings.all())
+      const folders = await listProviderRemoteFolders(
+        provider,
+        account,
+        parentId,
+        settings.transferRootDir
+      )
+      return { folders }
+    },
+
+    async startFolderSync(payload) {
+      const provider = String(payload?.provider || "").trim()
+      const folderId = String(payload?.folderId || "").trim()
+      const folderName = String(payload?.folderName || "").trim()
+      requireLoggedInAccount(provider)
+      if (isProviderRootFolder(provider, folderId)) {
+        throw new Error("请选择要同步的文件夹")
+      }
+      return host.jobs.start({
+        jobId: "syncFolder",
+        dedupeKey: `sync:${provider}`,
+        input: {
+          mode: "sync",
+          provider,
+          folderId,
+          folderName,
+        },
+      })
+    },
+
+    async getSyncJob(payload) {
+      const runId = String(payload?.runId || "").trim()
+      const provider = String(payload?.provider || "").trim()
+      const jobs = host.jobs.list({ jobId: "syncFolder", limit: 20 }) || []
+      let job = null
+      if (runId) {
+        job = jobs.find((j) => j.id === runId) || null
+      } else if (provider) {
+        job =
+          jobs.find(
+            (j) =>
+              String(j?.input?.provider || "") === provider &&
+              (j.status === "queued" || j.status === "running")
+          ) || null
+      }
+      return { job }
+    },
+
+    async cancelSyncJob(payload) {
+      const runId = String(payload?.runId || "").trim()
+      if (!runId) throw new Error("缺少 runId")
+      return { status: host.jobs.cancel(runId) }
     },
 
     async startQRLogin(payload) {
@@ -1924,9 +2452,10 @@ export default {
     async logoutAccount(payload) {
       const provider = String(payload?.provider || "").trim()
       const prevAcc = getProviderAccount(provider)
+      cancelProviderSyncJobs(provider)
       removeProviderAccount(provider)
       reconcileProviderAccountVisibility(provider, prevAcc, null)
-      return { ok: true, accounts: getAccountStatuses() }
+      return { ok: true, accounts: getAccountStatuses(), activeSyncJobs: listActiveSyncJobs() }
     },
 
     async refreshAccounts() {
@@ -2306,6 +2835,205 @@ export default {
         return hydratedRecord
       },
     },
+
+    syncFolder: {
+      maxConcurrent: 1,
+      maxDurationSec: 3600,
+      async run({ jobRunId, input, resume }) {
+        const checkCancelled = () => {
+          if (host.context?.isCancelled?.()) throw new Error("任务已取消")
+        }
+        let currentCheckpoint =
+          resume && typeof resume === "object" ? { ...resume } : { stage: "init" }
+        const report = (progress, message, checkpointPatch = null) => {
+          if (checkpointPatch && typeof checkpointPatch === "object") {
+            currentCheckpoint = { ...currentCheckpoint, ...checkpointPatch }
+          }
+          host.jobs.reportProgress(jobRunId, { progress, message, checkpoint: currentCheckpoint })
+        }
+
+        const provider = String(input?.provider || "").trim()
+        const folderId = String(input?.folderId || "").trim()
+        const folderName = String(input?.folderName || "").trim()
+        const settings = normalizeSettings(host.settings.all())
+        const account = requireLoggedInAccount(provider)
+        if (isProviderRootFolder(provider, folderId)) {
+          throw new Error("请选择要同步的文件夹")
+        }
+        checkCancelled()
+
+        report(5, `正在读取${providerLabel(provider)}目录…`, {
+          stage: "scanning_remote",
+          provider,
+          folderId,
+          folderName,
+        })
+
+        const { existingFids, existingPathByFid, usedPaths, recordsById } =
+          collectExistingProviderSyncState(provider, settings)
+        const { groups, truncated } = await scanSyncFolderGroups(
+          provider,
+          account,
+          folderId,
+          folderName,
+          checkCancelled,
+          report
+        )
+
+        if (groups.length === 0) {
+          const emptyResult = {
+            provider,
+            folderId,
+            folderName,
+            syncedGroups: 0,
+            syncedFiles: 0,
+            skippedGroups: 0,
+            failedGroups: 0,
+            truncated,
+          }
+          report(100, "在所选目录中未找到可同步的视频文件", { stage: "done" })
+          return emptyResult
+        }
+
+        let syncedGroups = 0
+        let syncedFiles = 0
+        let skippedGroups = 0
+        let failedGroups = 0
+        let filesSinceLastScan = 0
+        const writeOptions = {
+          skipExistingFids: existingFids,
+          existingPathByFid,
+          skipTmdbLookup: true,
+        }
+
+        for (let i = 0; i < groups.length; i++) {
+          checkCancelled()
+          const group = groups[i]
+          const hasNewVideo = group.videos.some((v) => !existingFids.has(String(v?.fid || "")))
+          if (!hasNewVideo) {
+            skippedGroups += 1
+            continue
+          }
+
+          const pct = Math.min(92, 36 + Math.round(((i + 1) / groups.length) * 56))
+          report(pct, `正在同步 (${i + 1}/${groups.length})：${group.title}`, {
+            stage: "writing_strm",
+            processedGroups: i,
+            totalGroups: groups.length,
+            syncedGroups,
+            syncedFiles,
+            skippedGroups,
+          })
+
+          try {
+            const writeOutcome = writeClassifiedVideosGroup(
+              provider,
+              settings,
+              group.title,
+              group.videos,
+              checkCancelled,
+              usedPaths,
+              null,
+              writeOptions
+            )
+            if (writeOutcome.writtenFiles.length > 0) {
+              syncedGroups += 1
+              syncedFiles += writeOutcome.writtenFiles.length
+              for (const wf of writeOutcome.writtenFiles) {
+                if (wf?.fid) {
+                  existingFids.add(String(wf.fid))
+                  if (wf.strmPath) existingPathByFid.set(String(wf.fid), normalizeRelPath(wf.strmPath))
+                }
+              }
+              const latestAccount = getProviderAccount(provider) || account
+              const accountId = resolveAccountIdentity(provider, latestAccount)
+              const recId = syncGroupRecordId(provider, folderId, group.groupKey)
+              const prevRec = recordsById.get(recId)
+              const mergedFiles = mergeSyncRecordFiles(prevRec?.files, writeOutcome.writtenFiles)
+              const savedRec = {
+                id: recId,
+                mode: "sync",
+                provider,
+                providerLabel: providerLabel(provider),
+                ...(accountId ? { accountId } : {}),
+                shareId: "",
+                sourceFolderId: folderId,
+                sourceFolderName: folderName,
+                title: writeOutcome.title || group.title,
+                year: writeOutcome.year || prevRec?.year || 0,
+                tmdbId: writeOutcome.tmdbId || prevRec?.tmdbId || 0,
+                mediaType: writeOutcome.mediaType || prevRec?.mediaType || "movie",
+                libraryId: Number(prevRec?.libraryId || 0),
+                fileCount: mergedFiles.length,
+                files: mergedFiles,
+                createdAt: Date.now(),
+              }
+              saveTransferredRecord(savedRec)
+              recordsById.set(recId, savedRec)
+              filesSinceLastScan += writeOutcome.writtenFiles.length
+              if (filesSinceLastScan >= 25) {
+                filesSinceLastScan = 0
+                try {
+                  ensureAndScanCloudLibrary(settings)
+                } catch (err) {
+                  host.log.warn("syncFolder: incremental ensureAndScan failed", {
+                    error: String(err?.message || err),
+                  })
+                }
+              }
+            } else {
+              skippedGroups += 1
+            }
+          } catch (err) {
+            if (host.context?.isCancelled?.() || String(err?.message || "").includes("任务已取消")) {
+              throw err
+            }
+            failedGroups += 1
+            host.log.warn("syncFolder: group write failed", {
+              provider,
+              folderId,
+              title: group.title,
+              error: String(err?.message || err),
+            })
+          }
+        }
+
+        if (filesSinceLastScan > 0) {
+          report(95, "正在触发媒体库扫描入库…", {
+            stage: "scanning_library",
+            syncedGroups,
+            syncedFiles,
+            skippedGroups,
+          })
+          try {
+            ensureAndScanCloudLibrary(settings)
+          } catch (err) {
+            host.log.warn("syncFolder: ensureAndScan failed", {
+              error: String(err?.message || err),
+            })
+          }
+        }
+
+        const summary = {
+          provider,
+          folderId,
+          folderName,
+          syncedGroups,
+          syncedFiles,
+          skippedGroups,
+          failedGroups,
+          truncated,
+        }
+        const finalMsg =
+          syncedFiles > 0
+            ? `已同步 ${syncedGroups} 部影片（${syncedFiles} 个文件），正在后台入库`
+            : skippedGroups > 0
+              ? `所选目录中的 ${skippedGroups} 部影片均已同步`
+              : "在所选目录中未找到可同步的视频文件"
+        report(100, finalMsg, { stage: "done", ...summary })
+        return summary
+      },
+    },
   },
 
   serve: {
@@ -2558,11 +3286,11 @@ async function healDeletedCloudStreamFile(provider, account, requestedFid, clien
 
   let matchedRecord = null
   let matchedFileEntry = null
+  let matchedSyncOnly = false
   for (const rec of records) {
     if (rec?.hiddenByAccountSwitch) continue
     if (String(rec?.provider || "") !== provider) continue
     if (rec?.accountId && !isRecordOwnedByAccount(rec, provider, account)) continue
-    if (!rec?.shareId) continue
     const files = Array.isArray(rec.files) ? rec.files : []
     const hit = files.find(
       (f) =>
@@ -2570,6 +3298,10 @@ async function healDeletedCloudStreamFile(provider, account, requestedFid, clien
         (Array.isArray(f?.prevFids) && f.prevFids.includes(requestedFid))
     )
     if (hit) {
+      if (!rec?.shareId) {
+        if (rec?.mode === "sync") matchedSyncOnly = true
+        continue
+      }
       matchedRecord = rec
       matchedFileEntry = hit
       break
@@ -2577,6 +3309,9 @@ async function healDeletedCloudStreamFile(provider, account, requestedFid, clien
   }
 
   if (!matchedRecord || !matchedFileEntry) {
+    if (matchedSyncOnly) {
+      throw new Error(`${providerLabel(provider)}中的同步文件已被删除，请重新同步目录后再播放`)
+    }
     throw new Error(`${providerLabel(provider)}中的转存文件已被删除且无分享源记录，请重新搜索转存后再播放`)
   }
 

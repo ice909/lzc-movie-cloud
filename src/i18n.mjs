@@ -83,8 +83,53 @@ export const CLOUD_EN_TRANSLATIONS = {
   获取二维码失败: "Failed to load QR code",
   "二维码已失效，请点击刷新": "QR code expired. Click refresh to try again.",
   "轮询扫码状态失败，请点击刷新重试": "Failed to check scan status. Click refresh to retry.",
-  刷新二维码: "Refresh QR",
+  "刷新二维码": "Refresh QR",
   "改用 {{credential}} 登录": "Use {{credential}} instead",
+
+  // Remote folder sync UI & status messages
+  同步影片: "Sync videos",
+  "同步影片中…": "Syncing videos...",
+  同步网盘影片: "Sync videos",
+  "同步中…": "Syncing...",
+  返回账号: "Back",
+  后退: "Back",
+  前进: "Forward",
+  名称: "Name",
+  选择文件夹: "Select folder",
+  选择要同步的网盘目录: "Choose a cloud folder to sync",
+  目录: "Folder",
+  根目录: "Root",
+  "正在读取文件夹…": "Loading folders...",
+  读取网盘目录失败: "Failed to load cloud folders",
+  重试: "Retry",
+  此目录没有子文件夹: "No subfolders in this folder",
+  "此目录没有子文件夹，可直接同步当前目录": "This folder has no subfolders. You can sync it directly.",
+  将同步的目录: "Folder to sync",
+  请选择要同步的文件夹: "Choose a folder to sync",
+  "点选文件夹同步，点右侧箭头进入": "Click to select, arrow to open",
+  进入子目录: "Open subfolder",
+  开始同步: "Sync current folder",
+  同步当前目录: "Sync current folder",
+  同步影片失败: "Failed to sync videos",
+  该网盘已有同步任务正在进行中: "A sync task is already running for this drive",
+  "已开始同步「{{folder}}」": 'Started syncing "{{folder}}"',
+  "正在同步「{{folder}}」": 'Syncing "{{folder}}"',
+  "正在同步网盘影片…": "Syncing drive videos...",
+  "后台同步中…": "Syncing in background...",
+  取消: "Cancel",
+  已取消同步: "Sync cancelled",
+  取消同步失败: "Failed to cancel sync",
+  "已同步 {{groups}} 部影片（{{files}} 个文件），正在后台入库":
+    "Synced {{groups}} titles ({{files}} files), indexing in background",
+  "所选目录中的 {{groups}} 部影片均已同步":
+    "All {{groups}} titles in this folder are already synced",
+  在所选目录中未找到可同步的视频文件: "No playable video files found in the selected folder",
+  "正在触发媒体库扫描入库…": "Scanning media library...",
+  "正在读取{{drive}}目录…": "Reading {{drive}} folder...",
+  "正在扫描目录 ({{done}}/{{total}})：{{name}}": "Scanning folder ({{done}}/{{total}}): {{name}}",
+  "正在同步 ({{done}}/{{total}})：{{name}}": "Syncing ({{done}}/{{total}}): {{name}}",
+  "{{drive}}中的同步文件已被删除，请重新同步目录后再播放":
+    "The synced file in {{drive}} was deleted. Please re-sync the folder before playing.",
 
   // Release tags & account detail tokens
   杜比视界: "Dolby Vision",
@@ -200,6 +245,48 @@ const DYNAMIC_BACKEND_PATTERNS = [
   { re: /^光鸭转存失败:\s*(.+)$/, key: "光鸭转存失败: {{detail}}" },
   { re: /^获取 115 二维码失败:\s*(.+)$/, key: "获取 115 二维码失败: {{detail}}" },
   { re: /^115 登录确认失败:\s*(.+)$/, key: "115 登录确认失败: {{detail}}" },
+  {
+    re: /^正在读取(.+)目录…$/,
+    format: (m, t) => t("正在读取{{drive}}目录…", { drive: t(m[1].trim()) }),
+  },
+  {
+    re: /^正在扫描目录 \((\d+)\/(\d+)\)：(.+)$/,
+    format: (m, t) =>
+      t("正在扫描目录 ({{done}}/{{total}})：{{name}}", {
+        done: m[1],
+        total: m[2],
+        name: m[3].trim(),
+      }),
+  },
+  {
+    re: /^正在同步 \((\d+)\/(\d+)\)：(.+)$/,
+    format: (m, t) =>
+      t("正在同步 ({{done}}/{{total}})：{{name}}", {
+        done: m[1],
+        total: m[2],
+        name: m[3].trim(),
+      }),
+  },
+  {
+    re: /^已同步 (\d+) 部影片（(\d+) 个文件），正在后台入库$/,
+    format: (m, t) =>
+      t("已同步 {{groups}} 部影片（{{files}} 个文件），正在后台入库", {
+        groups: m[1],
+        files: m[2],
+      }),
+  },
+  {
+    re: /^所选目录中的 (\d+) 部影片均已同步$/,
+    format: (m, t) =>
+      t("所选目录中的 {{groups}} 部影片均已同步", { groups: m[1] }),
+  },
+  {
+    re: /^(.+)中的同步文件已被删除，请重新同步目录后再播放$/,
+    format: (m, t) =>
+      t("{{drive}}中的同步文件已被删除，请重新同步目录后再播放", {
+        drive: t(m[1].trim()),
+      }),
+  },
 ]
 
 export function localizeBackendMessage(rawMessage, t, fallbackKey = "") {
@@ -208,9 +295,14 @@ export function localizeBackendMessage(rawMessage, t, fallbackKey = "") {
 
   for (const entry of DYNAMIC_BACKEND_PATTERNS) {
     const match = entry.re.exec(raw)
-    if (match?.[1]) {
-      const detail = entry.translateDetail ? t(match[1].trim()) : match[1].trim()
-      return t(entry.key, { detail })
+    if (match) {
+      if (typeof entry.format === "function") {
+        return entry.format(match, t)
+      }
+      if (match[1]) {
+        const detail = entry.translateDetail ? t(match[1].trim()) : match[1].trim()
+        return t(entry.key, { detail })
+      }
     }
   }
 

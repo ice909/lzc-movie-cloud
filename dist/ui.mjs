@@ -150,8 +150,49 @@ var CLOUD_EN_TRANSLATIONS = {
   获取二维码失败: "Failed to load QR code",
   "二维码已失效，请点击刷新": "QR code expired. Click refresh to try again.",
   "轮询扫码状态失败，请点击刷新重试": "Failed to check scan status. Click refresh to retry.",
-  刷新二维码: "Refresh QR",
+  "刷新二维码": "Refresh QR",
   "改用 {{credential}} 登录": "Use {{credential}} instead",
+  // Remote folder sync UI & status messages
+  同步影片: "Sync videos",
+  "同步影片中…": "Syncing videos...",
+  同步网盘影片: "Sync videos",
+  "同步中…": "Syncing...",
+  返回账号: "Back",
+  后退: "Back",
+  前进: "Forward",
+  名称: "Name",
+  选择文件夹: "Select folder",
+  选择要同步的网盘目录: "Choose a cloud folder to sync",
+  目录: "Folder",
+  根目录: "Root",
+  "正在读取文件夹…": "Loading folders...",
+  读取网盘目录失败: "Failed to load cloud folders",
+  重试: "Retry",
+  此目录没有子文件夹: "No subfolders in this folder",
+  "此目录没有子文件夹，可直接同步当前目录": "This folder has no subfolders. You can sync it directly.",
+  将同步的目录: "Folder to sync",
+  请选择要同步的文件夹: "Choose a folder to sync",
+  "点选文件夹同步，点右侧箭头进入": "Click to select, arrow to open",
+  进入子目录: "Open subfolder",
+  开始同步: "Sync current folder",
+  同步当前目录: "Sync current folder",
+  同步影片失败: "Failed to sync videos",
+  该网盘已有同步任务正在进行中: "A sync task is already running for this drive",
+  "已开始同步「{{folder}}」": 'Started syncing "{{folder}}"',
+  "正在同步「{{folder}}」": 'Syncing "{{folder}}"',
+  "正在同步网盘影片…": "Syncing drive videos...",
+  "后台同步中…": "Syncing in background...",
+  取消: "Cancel",
+  已取消同步: "Sync cancelled",
+  取消同步失败: "Failed to cancel sync",
+  "已同步 {{groups}} 部影片（{{files}} 个文件），正在后台入库": "Synced {{groups}} titles ({{files}} files), indexing in background",
+  "所选目录中的 {{groups}} 部影片均已同步": "All {{groups}} titles in this folder are already synced",
+  在所选目录中未找到可同步的视频文件: "No playable video files found in the selected folder",
+  "正在触发媒体库扫描入库…": "Scanning media library...",
+  "正在读取{{drive}}目录…": "Reading {{drive}} folder...",
+  "正在扫描目录 ({{done}}/{{total}})：{{name}}": "Scanning folder ({{done}}/{{total}}): {{name}}",
+  "正在同步 ({{done}}/{{total}})：{{name}}": "Syncing ({{done}}/{{total}}): {{name}}",
+  "{{drive}}中的同步文件已被删除，请重新同步目录后再播放": "The synced file in {{drive}} was deleted. Please re-sync the folder before playing.",
   // Release tags & account detail tokens
   杜比视界: "Dolby Vision",
   全景声: "Atmos",
@@ -245,16 +286,58 @@ var DYNAMIC_BACKEND_PATTERNS = [
   { re: /^光鸭分享已失效或无法访问:\s*(.+)$/, key: "光鸭分享已失效或无法访问: {{detail}}" },
   { re: /^光鸭转存失败:\s*(.+)$/, key: "光鸭转存失败: {{detail}}" },
   { re: /^获取 115 二维码失败:\s*(.+)$/, key: "获取 115 二维码失败: {{detail}}" },
-  { re: /^115 登录确认失败:\s*(.+)$/, key: "115 登录确认失败: {{detail}}" }
+  { re: /^115 登录确认失败:\s*(.+)$/, key: "115 登录确认失败: {{detail}}" },
+  {
+    re: /^正在读取(.+)目录…$/,
+    format: (m, t) => t("正在读取{{drive}}目录…", { drive: t(m[1].trim()) })
+  },
+  {
+    re: /^正在扫描目录 \((\d+)\/(\d+)\)：(.+)$/,
+    format: (m, t) => t("正在扫描目录 ({{done}}/{{total}})：{{name}}", {
+      done: m[1],
+      total: m[2],
+      name: m[3].trim()
+    })
+  },
+  {
+    re: /^正在同步 \((\d+)\/(\d+)\)：(.+)$/,
+    format: (m, t) => t("正在同步 ({{done}}/{{total}})：{{name}}", {
+      done: m[1],
+      total: m[2],
+      name: m[3].trim()
+    })
+  },
+  {
+    re: /^已同步 (\d+) 部影片（(\d+) 个文件），正在后台入库$/,
+    format: (m, t) => t("已同步 {{groups}} 部影片（{{files}} 个文件），正在后台入库", {
+      groups: m[1],
+      files: m[2]
+    })
+  },
+  {
+    re: /^所选目录中的 (\d+) 部影片均已同步$/,
+    format: (m, t) => t("所选目录中的 {{groups}} 部影片均已同步", { groups: m[1] })
+  },
+  {
+    re: /^(.+)中的同步文件已被删除，请重新同步目录后再播放$/,
+    format: (m, t) => t("{{drive}}中的同步文件已被删除，请重新同步目录后再播放", {
+      drive: t(m[1].trim())
+    })
+  }
 ];
 function localizeBackendMessage(rawMessage, t, fallbackKey = "") {
   const raw = String(rawMessage || "").trim();
   if (!raw) return fallbackKey ? t(fallbackKey) : "";
   for (const entry of DYNAMIC_BACKEND_PATTERNS) {
     const match = entry.re.exec(raw);
-    if (match?.[1]) {
-      const detail = entry.translateDetail ? t(match[1].trim()) : match[1].trim();
-      return t(entry.key, { detail });
+    if (match) {
+      if (typeof entry.format === "function") {
+        return entry.format(match, t);
+      }
+      if (match[1]) {
+        const detail = entry.translateDetail ? t(match[1].trim()) : match[1].trim();
+        return t(entry.key, { detail });
+      }
     }
   }
   return t(raw);
@@ -410,6 +493,7 @@ function register(ctx) {
     "115": { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 },
     guangya: { loggedIn: false, accountId: "", nickname: "", detail: "", usedBytes: 0, totalBytes: 0, freeBytes: 0, usagePercent: 0, lowSpace: false, updatedAt: 0 }
   });
+  const syncStates = reactive({ quark: null, "115": null, guangya: null });
   const cardStates = reactive({});
   const invalidatedDrives = reactive({ quark: false, "115": false, guangya: false });
   const resolvedPosters = reactive({});
@@ -418,6 +502,7 @@ function register(ctx) {
   const importedRev = ref(0);
   const posterRequestedKeys = /* @__PURE__ */ new Set();
   const activePollers = /* @__PURE__ */ new Map();
+  const activeSyncPollers = /* @__PURE__ */ new Map();
   const searchCursorByKey = /* @__PURE__ */ new Map();
   let disposed = false;
   let accountDialogOpen = false;
@@ -513,6 +598,10 @@ function register(ctx) {
   function clearDriveImportedState(provider) {
     const drive = String(provider || "").trim();
     if (!drive) return;
+    stopSyncPoller(drive);
+    if (Object.prototype.hasOwnProperty.call(syncStates, drive)) {
+      syncStates[drive] = null;
+    }
     if (Object.prototype.hasOwnProperty.call(invalidatedDrives, drive)) {
       invalidatedDrives[drive] = true;
     }
@@ -604,6 +693,206 @@ function register(ctx) {
       clearTimeout(timer);
       activePollers.delete(key);
     }
+  }
+  function stopSyncPoller(provider) {
+    const timer = activeSyncPollers.get(provider);
+    if (timer) {
+      clearTimeout(timer);
+      activeSyncPollers.delete(provider);
+    }
+  }
+  function applySyncJobSnapshot(provider, job) {
+    if (!provider || !Object.prototype.hasOwnProperty.call(syncStates, provider)) return;
+    if (!job || job.status !== "queued" && job.status !== "running") {
+      syncStates[provider] = null;
+      return;
+    }
+    syncStates[provider] = {
+      runId: String(job.id || ""),
+      status: String(job.status || "running"),
+      progress: jobProgressValue(job),
+      message: String(job.message || ""),
+      folderName: String(job.input?.folderName || "")
+    };
+  }
+  function pollSyncJob(provider, runId) {
+    if (!provider || !runId || disposed) return;
+    stopSyncPoller(provider);
+    const tick = async () => {
+      if (disposed) return;
+      try {
+        const res = await ctx.plugin.invoke("getSyncJob", { runId, provider });
+        if (disposed) return;
+        const job = res?.job;
+        if (!job) {
+          stopSyncPoller(provider);
+          syncStates[provider] = null;
+          return;
+        }
+        if (job.status === "done") {
+          stopSyncPoller(provider);
+          syncStates[provider] = null;
+          const syncedFiles = Number(job.result?.syncedFiles || 0);
+          if (syncedFiles > 0) {
+            ctx.media?.invalidateLibrary?.();
+          }
+          return;
+        }
+        if (job.status === "failed" || job.status === "cancelled") {
+          stopSyncPoller(provider);
+          syncStates[provider] = null;
+          return;
+        }
+        applySyncJobSnapshot(provider, job);
+        activeSyncPollers.set(provider, setTimeout(tick, 1500));
+      } catch {
+        if (!disposed) {
+          activeSyncPollers.set(provider, setTimeout(tick, 2200));
+        }
+      }
+    };
+    activeSyncPollers.set(provider, setTimeout(tick, 1e3));
+  }
+  function syncActiveSyncJobs(jobs) {
+    if (!Array.isArray(jobs)) return;
+    const activeProviders = /* @__PURE__ */ new Set();
+    for (const job of jobs) {
+      if (!job || job.status !== "queued" && job.status !== "running") continue;
+      const provider = String(job.input?.provider || "");
+      if (!provider || !Object.prototype.hasOwnProperty.call(syncStates, provider)) continue;
+      activeProviders.add(provider);
+      applySyncJobSnapshot(provider, job);
+      if (!activeSyncPollers.has(provider) && job.id) {
+        pollSyncJob(provider, String(job.id));
+      }
+    }
+    for (const d of DRIVE_LIST) {
+      if (!activeProviders.has(d.key) && syncStates[d.key]) {
+        stopSyncPoller(d.key);
+        syncStates[d.key] = null;
+      }
+    }
+  }
+  function renderFolderSvg(size = 20) {
+    if (UI.SvgIcon) {
+      return h(UI.SvgIcon, {
+        class: "cloud-folder-icon",
+        name: "media-library-folder",
+        width: size,
+        height: size,
+        color: ""
+      });
+    }
+    return h(
+      "svg",
+      {
+        class: "cloud-folder-icon",
+        width: size,
+        height: size,
+        viewBox: "0 0 32 32",
+        fill: "none",
+        "aria-hidden": "true"
+      },
+      [
+        h("path", {
+          "fill-rule": "evenodd",
+          "clip-rule": "evenodd",
+          d: "M5.05263 2H14.7492C16.0893 2 17.3744 2.53233 18.322 3.47989L18.7306 3.88855C19.6782 4.83611 20.9634 5.36844 22.3034 5.36844H26.9474C29.7379 5.36844 32 7.63059 32 10.4211V20.5264H0V7.05266C0 4.26215 2.26214 2 5.05263 2Z",
+          fill: "#6BBBF5"
+        }),
+        h("path", {
+          "fill-rule": "evenodd",
+          "clip-rule": "evenodd",
+          d: "M6.73683 7.89453H25.2631C27.1235 7.89453 28.6316 9.40263 28.6316 11.263V18.842H3.36841V11.263C3.36841 9.40263 4.8765 7.89453 6.73683 7.89453Z",
+          fill: "#E2F3FF"
+        }),
+        h("path", {
+          "fill-rule": "evenodd",
+          "clip-rule": "evenodd",
+          d: "M5.05263 10.4209H26.9474C29.7379 10.4209 32 12.6831 32 15.4736V25.5789C32 28.3694 29.7379 30.6315 26.9474 30.6315H5.05263C2.26214 30.6315 0 28.3694 0 25.5789V15.4736C0 12.6831 2.26214 10.4209 5.05263 10.4209Z",
+          fill: "#8AD1FF"
+        })
+      ]
+    );
+  }
+  function renderNavBackSvg() {
+    return h(
+      "svg",
+      {
+        width: 20,
+        height: 20,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        "aria-hidden": "true"
+      },
+      [
+        h("path", {
+          d: "M14 17L9 12L14 7",
+          stroke: "currentColor",
+          "stroke-width": 1.6,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round"
+        })
+      ]
+    );
+  }
+  function renderMobileBreadcrumbSlashSvg() {
+    return h(
+      "svg",
+      {
+        class: "cloud-fp-mobile-slash",
+        width: 7,
+        height: 13,
+        viewBox: "0 0 7 13",
+        fill: "none",
+        "aria-hidden": "true"
+      },
+      [
+        h("path", {
+          d: "M4.927 0.339999H6.123L1.586 12.3H0.377L4.927 0.339999Z",
+          fill: "currentColor"
+        })
+      ]
+    );
+  }
+  function renderMobileCheckboxSvg(checked) {
+    if (UI.SvgIcon) {
+      return h(UI.SvgIcon, {
+        name: checked ? "app-选中" : "app-不透明未选中",
+        width: 18,
+        height: 18,
+        color: ""
+      });
+    }
+    return h(
+      "svg",
+      {
+        width: 18,
+        height: 18,
+        viewBox: "0 0 16 16",
+        fill: "none",
+        "aria-hidden": "true"
+      },
+      checked ? [
+        h("rect", { width: 16, height: 16, rx: 8, fill: "var(--primary, #2563eb)" }),
+        h("path", {
+          d: "M4.5 8L7 10.5L12 5.5",
+          stroke: "#ffffff",
+          "stroke-width": 1.6,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round"
+        })
+      ] : [
+        h("rect", {
+          x: 0.5,
+          y: 0.5,
+          width: 15,
+          height: 15,
+          rx: 7.5,
+          stroke: "var(--divider, #cdcdcd)"
+        })
+      ]
+    );
   }
   function syncActiveJobs(jobs) {
     if (!Array.isArray(jobs)) return;
@@ -920,6 +1209,16 @@ function register(ctx) {
         const manualCredential = ref("");
         const manualSubmitting = ref(false);
         const actionBusy = ref(false);
+        const showFolderPicker = ref(false);
+        const folderPath = ref([]);
+        const folderEntries = ref([]);
+        const selectedFolder = ref(null);
+        const folderLoading = ref(false);
+        const folderError = ref("");
+        const syncSubmitting = ref(false);
+        const folderListRef = ref(null);
+        const accScrollRef = ref(null);
+        let folderReqSeq = 0;
         let pollTimer = null;
         let dialogUnmounted = false;
         function clearQrPoll() {
@@ -1034,7 +1333,11 @@ function register(ctx) {
           actionBusy.value = true;
           try {
             const res = await ctx.plugin.invoke("logoutAccount", { provider });
+            stopSyncPoller(provider);
+            syncStates[provider] = null;
+            showFolderPicker.value = false;
             syncAccounts(res?.accounts);
+            if (res?.activeSyncJobs) syncActiveSyncJobs(res.activeSyncJobs);
             ctx.ui.toast.success(t("已退出{{drive}}网盘", { drive: driveShortLabel(provider) }));
             void loadQr(provider);
           } catch (err) {
@@ -1056,21 +1359,108 @@ function register(ctx) {
             actionBusy.value = false;
           }
         }
+        async function browseRemoteFolder(nextPath) {
+          const provider = activeTab.value;
+          if (!accountsState[provider]?.loggedIn || syncSubmitting.value) return;
+          const normalizedPath = Array.isArray(nextPath) ? [...nextPath] : [];
+          const reqId = ++folderReqSeq;
+          folderPath.value = normalizedPath;
+          selectedFolder.value = null;
+          folderEntries.value = [];
+          folderLoading.value = true;
+          folderError.value = "";
+          const parent = normalizedPath.length > 0 ? normalizedPath[normalizedPath.length - 1] : null;
+          try {
+            const res = await ctx.plugin.invoke("listRemoteFolders", {
+              provider,
+              parentId: parent ? parent.id : ""
+            });
+            if (dialogUnmounted || reqId !== folderReqSeq || activeTab.value !== provider) return;
+            folderEntries.value = Array.isArray(res?.folders) ? res.folders : [];
+          } catch (err) {
+            if (dialogUnmounted || reqId !== folderReqSeq || activeTab.value !== provider) return;
+            folderError.value = localizeBackendMessage(err?.message, t, "读取网盘目录失败");
+          } finally {
+            if (!dialogUnmounted && reqId === folderReqSeq) {
+              folderLoading.value = false;
+            }
+          }
+        }
+        function toggleSelectFolder(folder) {
+          if (syncSubmitting.value) return;
+          if (selectedFolder.value?.id === folder.id) {
+            selectedFolder.value = null;
+          } else {
+            selectedFolder.value = folder;
+          }
+        }
+        function openFolderPicker() {
+          const provider = activeTab.value;
+          if (!accountsState[provider]?.loggedIn || syncStates[provider]) return;
+          showFolderPicker.value = true;
+          void browseRemoteFolder([]);
+        }
+        function closeFolderPicker() {
+          folderReqSeq += 1;
+          showFolderPicker.value = false;
+          folderPath.value = [];
+          selectedFolder.value = null;
+          folderEntries.value = [];
+          folderLoading.value = false;
+          folderError.value = "";
+        }
+        async function handleStartFolderSync() {
+          const provider = activeTab.value;
+          const currentFolder = folderPath.value.length > 0 ? folderPath.value[folderPath.value.length - 1] : null;
+          const targetFolder = selectedFolder.value || currentFolder;
+          if (!targetFolder?.id || folderLoading.value || folderError.value || syncSubmitting.value) {
+            return;
+          }
+          syncSubmitting.value = true;
+          try {
+            const res = await ctx.plugin.invoke("startFolderSync", {
+              provider,
+              folderId: targetFolder.id,
+              folderName: targetFolder.name
+            });
+            const job = res?.job || res;
+            if (!job?.id) {
+              ctx.ui.toast.error(t("同步影片失败"));
+              return;
+            }
+            applySyncJobSnapshot(provider, job);
+            pollSyncJob(provider, String(job.id));
+            closeFolderPicker();
+            closeDialog();
+            if (res?.existing) {
+              ctx.ui.toast.info(t("该网盘已有同步任务正在进行中"));
+            } else {
+              ctx.ui.toast.success(t("已开始同步「{{folder}}」", { folder: targetFolder.name }));
+            }
+          } catch (err) {
+            ctx.ui.toast.error(localizeBackendMessage(err?.message, t, "同步影片失败"));
+          } finally {
+            syncSubmitting.value = false;
+          }
+        }
         watch(activeTab, (provider) => {
           showManual.value = false;
           manualCredential.value = "";
+          closeFolderPicker();
           void loadQr(provider);
         });
         onMounted(async () => {
           try {
             const res = await ctx.plugin.invoke("getAccounts", {});
             syncAccounts(res?.accounts);
+            syncActiveSyncJobs(res?.activeSyncJobs);
           } catch {
           }
           void loadQr(activeTab.value);
         });
         onBeforeUnmount(() => {
           dialogUnmounted = true;
+          folderReqSeq += 1;
           clearQrPoll();
           accountDialogOpen = false;
           activeAccountDialog = null;
@@ -1088,75 +1478,351 @@ function register(ctx) {
             key: d.key,
             label: t(d.label)
           }));
-          const bodyNode = acc.loggedIn ? h("div", { class: "cloud-acc-panel cloud-acc-connected" }, [
-            h("div", { class: "cloud-acc-card" }, [
-              h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, currentDriveShort.slice(0, 2)),
-              h("div", { class: "cloud-acc-identity" }, [
-                h("div", { class: "cloud-acc-title-row" }, [
-                  h("span", { class: "cloud-acc-name" }, displayNickname),
-                  vipBadge ? h("span", { class: "cloud-acc-vip" }, vipBadge) : null
-                ]),
+          const activeSync = syncStates[provider];
+          const isMobilePicker = Boolean(ctx.ui?.isMobile?.value);
+          const useHostScrollBar = Boolean(!isMobilePicker && UI.ScrollBar);
+          const currentFolder = folderPath.value.length > 0 ? folderPath.value[folderPath.value.length - 1] : null;
+          const targetFolder = selectedFolder.value || currentFolder;
+          const pcBreadcrumbNode = h("div", { class: "cloud-fp-toolbar" }, [
+            h(
+              "button",
+              {
+                type: "button",
+                class: "cloud-fp-nav-btn",
+                title: t("返回账号"),
+                "aria-label": t("返回账号"),
+                disabled: syncSubmitting.value,
+                onClick: closeFolderPicker
+              },
+              [renderNavBackSvg()]
+            ),
+            h("div", { class: "cloud-fp-address-box" }, [
+              h("nav", { class: "cloud-fp-breadcrumb", "aria-label": t("目录") }, [
                 h(
-                  "div",
-                  { class: "cloud-acc-sub" },
-                  extraText || t("{{drive}} · 授权有效", { drive: currentDriveLabel })
-                )
-              ]),
-              h("span", { class: "cloud-acc-online" }, t("已登录"))
-            ]),
-            h("div", { class: "cloud-acc-meta-list" }, [
-              h("div", { class: "cloud-acc-meta-row" }, [
-                h("span", { class: "cloud-acc-meta-label" }, t("所属渠道")),
-                h("span", { class: "cloud-acc-meta-val" }, currentDriveLabel)
-              ]),
-              h("div", { class: "cloud-acc-meta-row" }, [
-                h("span", { class: "cloud-acc-meta-label" }, t("会员 / 详情")),
-                h("span", { class: "cloud-acc-meta-val" }, localizedDetail || t("普通账号"))
-              ]),
-              h("div", { class: "cloud-acc-meta-row" }, [
-                h("span", { class: "cloud-acc-meta-label" }, t("最近同步")),
-                h("span", { class: "cloud-acc-meta-val" }, formatUpdatedTime(acc.updatedAt))
-              ]),
-              acc.totalBytes > 0 ? h("div", { class: "cloud-acc-quota-row" }, [
-                h("div", { class: "cloud-acc-meta-row" }, [
-                  h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? t("空间告警") : t("空间容量")),
+                  "button",
+                  {
+                    type: "button",
+                    class: [
+                      "cloud-fp-crumb-btn",
+                      folderPath.value.length === 0 ? "is-current" : ""
+                    ],
+                    disabled: syncSubmitting.value || folderPath.value.length === 0,
+                    onClick: () => browseRemoteFolder([])
+                  },
+                  currentDriveLabel
+                ),
+                folderPath.value.length > 1 ? h("span", { class: "cloud-fp-crumb-sep", "aria-hidden": "true" }, "/") : null,
+                folderPath.value.length > 1 ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "cloud-fp-crumb-btn",
+                    title: folderPath.value[folderPath.value.length - 2].name,
+                    disabled: syncSubmitting.value,
+                    onClick: () => browseRemoteFolder(folderPath.value.slice(0, -1))
+                  },
+                  "..."
+                ) : null,
+                currentFolder ? h("span", { class: "cloud-fp-crumb-sep", "aria-hidden": "true" }, "/") : null,
+                currentFolder ? h(
+                  "span",
+                  { class: "cloud-fp-crumb-current", title: currentFolder.name },
+                  currentFolder.name
+                ) : null
+              ])
+            ])
+          ]);
+          const mobileBreadcrumbNode = h(
+            "nav",
+            { class: "cloud-fp-mobile-breadcrumb", "aria-label": t("目录") },
+            [
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: [
+                    "cloud-fp-mobile-root-chip",
+                    folderPath.value.length === 0 ? "is-current" : ""
+                  ],
+                  disabled: syncSubmitting.value || folderPath.value.length === 0,
+                  onClick: () => browseRemoteFolder([])
+                },
+                currentDriveLabel
+              ),
+              ...folderPath.value.flatMap((seg, idx) => {
+                const isLast = idx === folderPath.value.length - 1;
+                return [
+                  renderMobileBreadcrumbSlashSvg(),
+                  isLast ? h(
+                    "span",
+                    { class: "cloud-fp-mobile-crumb is-current", title: seg.name },
+                    seg.name
+                  ) : h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "cloud-fp-mobile-crumb",
+                      title: seg.name,
+                      disabled: syncSubmitting.value,
+                      onClick: () => browseRemoteFolder(folderPath.value.slice(0, idx + 1))
+                    },
+                    seg.name
+                  )
+                ];
+              })
+            ]
+          );
+          const folderListBody = folderLoading.value ? h(
+            "div",
+            {
+              class: "cloud-folder-state",
+              role: "status",
+              "aria-label": t("正在读取文件夹…")
+            },
+            [h(UI.Loading, { width: 26, height: 26 })]
+          ) : folderError.value ? h("div", { class: "cloud-folder-state is-error" }, [
+            h("span", folderError.value),
+            h(
+              UI.Button,
+              {
+                size: "small",
+                variant: "default",
+                onClick: () => browseRemoteFolder(folderPath.value)
+              },
+              () => t("重试")
+            )
+          ]) : folderEntries.value.length === 0 ? h(
+            "div",
+            { class: "cloud-folder-state" },
+            currentFolder ? t("此目录没有子文件夹，可直接同步当前目录") : t("此目录没有子文件夹")
+          ) : folderEntries.value.map((folder) => {
+            const isSelected = selectedFolder.value?.id === folder.id;
+            if (isMobilePicker) {
+              return h(
+                "div",
+                {
+                  key: folder.id,
+                  role: "option",
+                  "aria-selected": String(isSelected),
+                  class: ["cloud-fp-row", "is-mobile", isSelected ? "is-selected" : ""],
+                  onClick: () => browseRemoteFolder([...folderPath.value, folder])
+                },
+                [
+                  renderFolderSvg(28),
                   h(
                     "span",
-                    { class: acc.lowSpace ? "cloud-acc-meta-val cloud-acc-low-space" : "cloud-acc-meta-val" },
-                    t("{{used}} / {{total}}（剩余 {{free}}）", {
-                      used: formatBytes(acc.usedBytes),
-                      total: formatBytes(acc.totalBytes),
-                      free: formatBytes(acc.freeBytes)
-                    })
+                    { class: "cloud-fp-row-name", title: folder.name },
+                    folder.name
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "cloud-fp-mobile-check",
+                      "aria-label": t("选择文件夹"),
+                      "aria-pressed": String(isSelected),
+                      disabled: syncSubmitting.value,
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        toggleSelectFolder(folder);
+                      }
+                    },
+                    [renderMobileCheckboxSvg(isSelected)]
                   )
-                ]),
-                h(UI.Progress, {
-                  percent: acc.usagePercent,
-                  status: acc.lowSpace ? "danger" : "normal",
-                  showText: false
-                })
-              ]) : null
+                ]
+              );
+            }
+            return h(
+              "div",
+              {
+                key: folder.id,
+                role: "option",
+                "aria-selected": String(isSelected),
+                class: ["cloud-fp-row", isSelected ? "is-selected" : ""],
+                onClick: (e) => {
+                  e.stopPropagation();
+                  toggleSelectFolder(folder);
+                },
+                onDblclick: (e) => {
+                  e.stopPropagation();
+                  void browseRemoteFolder([...folderPath.value, folder]);
+                }
+              },
+              [
+                renderFolderSvg(20),
+                h(
+                  "span",
+                  { class: "cloud-fp-row-name", title: folder.name },
+                  folder.name
+                )
+              ]
+            );
+          });
+          const bodyNode = acc.loggedIn ? showFolderPicker.value ? h(
+            "div",
+            {
+              class: [
+                "cloud-acc-panel",
+                "cloud-folder-panel",
+                isMobilePicker ? "is-mobile" : "is-pc"
+              ]
+            },
+            [
+              isMobilePicker ? mobileBreadcrumbNode : pcBreadcrumbNode,
+              h("div", { class: "cloud-fp-body" }, [
+                h("div", { class: "cloud-fp-list-wrap" }, [
+                  useHostScrollBar ? h(UI.ScrollBar, {
+                    containerEl: folderListRef.value,
+                    rightOffset: 2,
+                    thin: true
+                  }) : null,
+                  h(
+                    "div",
+                    {
+                      ref: folderListRef,
+                      class: [
+                        "cloud-folder-list",
+                        isMobilePicker ? "is-mobile" : "is-pc",
+                        useHostScrollBar ? "has-custom-scrollbar" : ""
+                      ],
+                      role: "listbox",
+                      onClick: () => {
+                        if (!isMobilePicker && !syncSubmitting.value) {
+                          selectedFolder.value = null;
+                        }
+                      }
+                    },
+                    [folderListBody]
+                  )
+                ])
+              ]),
+              h(
+                "div",
+                { class: ["cloud-folder-footer", isMobilePicker ? "is-mobile" : "is-pc"] },
+                [
+                  h(
+                    UI.Button,
+                    {
+                      size: isMobilePicker ? "medium" : "small",
+                      variant: "default",
+                      disabled: syncSubmitting.value,
+                      onClick: closeFolderPicker
+                    },
+                    () => t("取消")
+                  ),
+                  h(
+                    UI.Button,
+                    {
+                      size: isMobilePicker ? "medium" : "small",
+                      variant: "primary",
+                      disabled: !targetFolder || folderLoading.value || Boolean(folderError.value) || syncSubmitting.value,
+                      onClick: handleStartFolderSync
+                    },
+                    () => t("同步当前目录")
+                  )
+                ]
+              )
+            ]
+          ) : h("div", { class: "cloud-acc-panel cloud-acc-connected" }, [
+            h("div", { class: "cloud-acc-scroll-wrap" }, [
+              useHostScrollBar ? h(UI.ScrollBar, {
+                containerEl: accScrollRef.value,
+                rightOffset: 2,
+                thin: true
+              }) : null,
+              h(
+                "div",
+                {
+                  ref: accScrollRef,
+                  class: [
+                    "cloud-acc-scroll",
+                    useHostScrollBar ? "has-custom-scrollbar" : ""
+                  ]
+                },
+                [
+                  h("div", { class: "cloud-acc-card" }, [
+                    h("div", { class: `cloud-acc-avatar cloud-acc-avatar-${provider}` }, currentDriveShort.slice(0, 2)),
+                    h("div", { class: "cloud-acc-identity" }, [
+                      h("div", { class: "cloud-acc-title-row" }, [
+                        h("span", { class: "cloud-acc-name" }, displayNickname),
+                        vipBadge ? h("span", { class: "cloud-acc-vip" }, vipBadge) : null
+                      ]),
+                      h(
+                        "div",
+                        { class: "cloud-acc-sub" },
+                        extraText || t("{{drive}} · 授权有效", { drive: currentDriveLabel })
+                      )
+                    ]),
+                    h("span", { class: "cloud-acc-online" }, t("已登录"))
+                  ]),
+                  h("div", { class: "cloud-acc-meta-list" }, [
+                    h("div", { class: "cloud-acc-meta-row" }, [
+                      h("span", { class: "cloud-acc-meta-label" }, t("所属渠道")),
+                      h("span", { class: "cloud-acc-meta-val" }, currentDriveLabel)
+                    ]),
+                    h("div", { class: "cloud-acc-meta-row" }, [
+                      h("span", { class: "cloud-acc-meta-label" }, t("会员 / 详情")),
+                      h("span", { class: "cloud-acc-meta-val" }, localizedDetail || t("普通账号"))
+                    ]),
+                    h("div", { class: "cloud-acc-meta-row" }, [
+                      h("span", { class: "cloud-acc-meta-label" }, t("最近同步")),
+                      h("span", { class: "cloud-acc-meta-val" }, formatUpdatedTime(acc.updatedAt))
+                    ]),
+                    acc.totalBytes > 0 ? h("div", { class: "cloud-acc-quota-row" }, [
+                      h("div", { class: "cloud-acc-meta-row" }, [
+                        h("span", { class: "cloud-acc-meta-label" }, acc.lowSpace ? t("空间告警") : t("空间容量")),
+                        h(
+                          "span",
+                          { class: acc.lowSpace ? "cloud-acc-meta-val cloud-acc-low-space" : "cloud-acc-meta-val" },
+                          t("{{used}} / {{total}}（剩余 {{free}}）", {
+                            used: formatBytes(acc.usedBytes),
+                            total: formatBytes(acc.totalBytes),
+                            free: formatBytes(acc.freeBytes)
+                          })
+                        )
+                      ]),
+                      h(UI.Progress, {
+                        percent: acc.usagePercent,
+                        status: acc.lowSpace ? "danger" : "normal",
+                        showText: false
+                      })
+                    ]) : null
+                  ])
+                ]
+              )
             ]),
             h("div", { class: "cloud-acc-footer" }, [
+              h("div", { class: "cloud-acc-footer-left" }, [
+                h(
+                  UI.Button,
+                  {
+                    size: "small",
+                    variant: "default",
+                    disabled: actionBusy.value,
+                    onClick: handleRefreshAccounts
+                  },
+                  () => t("刷新状态")
+                ),
+                h(
+                  UI.Button,
+                  {
+                    size: "small",
+                    variant: "danger",
+                    disabled: actionBusy.value,
+                    onClick: () => handleLogout(provider)
+                  },
+                  () => t("退出登录")
+                )
+              ]),
               h(
                 UI.Button,
                 {
                   size: "small",
-                  variant: "default",
-                  loading: actionBusy.value,
-                  onClick: handleRefreshAccounts
+                  variant: "primary",
+                  disabled: Boolean(activeSync) || actionBusy.value,
+                  onClick: openFolderPicker
                 },
-                () => t("刷新状态")
-              ),
-              h(
-                UI.Button,
-                {
-                  size: "small",
-                  variant: "danger",
-                  loading: actionBusy.value,
-                  onClick: () => handleLogout(provider)
-                },
-                () => t("退出登录")
+                () => activeSync ? t("同步影片中…") : t("同步影片")
               )
             ])
           ]) : showManual.value ? h("div", { class: "cloud-acc-panel cloud-manual-panel" }, [
@@ -1206,8 +1872,7 @@ function register(ctx) {
                 {
                   size: "small",
                   variant: "primary",
-                  loading: manualSubmitting.value,
-                  disabled: !manualCredential.value.trim(),
+                  disabled: !manualCredential.value.trim() || manualSubmitting.value,
                   onClick: handleManualImport
                 },
                 () => t("验证并登录")
@@ -1216,7 +1881,7 @@ function register(ctx) {
           ]) : h("div", { class: "cloud-acc-panel cloud-qr-panel" }, [
             h("div", { class: "cloud-qr-center" }, [
               h("div", { class: "cloud-qr-box" }, [
-                qrLoading.value ? h(UI.Loading, { size: "medium" }) : qrData.value?.qrImageDataUri ? h("img", {
+                qrLoading.value ? h(UI.Loading, { width: 26, height: 26 }) : qrData.value?.qrImageDataUri ? h("img", {
                   src: qrData.value.qrImageDataUri,
                   alt: t("{{drive}}登录二维码", { drive: currentDriveLabel }),
                   class: "cloud-qr-img"
@@ -1230,7 +1895,7 @@ function register(ctx) {
                 {
                   size: "small",
                   variant: "default",
-                  loading: qrLoading.value,
+                  disabled: qrLoading.value,
                   onClick: () => loadQr(provider)
                 },
                 () => t("刷新二维码")
@@ -1249,14 +1914,14 @@ function register(ctx) {
             ])
           ]);
           return h("div", { class: "cloud-account-dialog" }, [
-            options.reason ? h("div", { class: "cloud-account-tip" }, options.reason) : null,
-            h(UI.Tabs, {
+            options.reason && !showFolderPicker.value ? h("div", { class: "cloud-account-tip" }, options.reason) : null,
+            !showFolderPicker.value ? h(UI.Tabs, {
               modelValue: activeTab.value,
               items: tabItems,
               "onUpdate:modelValue": (v) => {
                 activeTab.value = String(v);
               }
-            }),
+            }) : null,
             bodyNode
           ]);
         };
@@ -1866,6 +2531,12 @@ function register(ctx) {
       for (const key of [...activePollers.keys()]) {
         stopPoller(key);
       }
+      for (const provider of [...activeSyncPollers.keys()]) {
+        stopSyncPoller(provider);
+      }
+      syncStates.quark = null;
+      syncStates["115"] = null;
+      syncStates.guangya = null;
       lastPreviewKeyword.value = "";
       importedRawEntries = [];
       importedIndexByDrive.clear();

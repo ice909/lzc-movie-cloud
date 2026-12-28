@@ -204,7 +204,8 @@ test("cloud plugin registers complete English translations covering manifest, se
   assert.equal(openedDialogs.length, 1)
   assert.equal(openedDialogs[0].title, "Cloud Accounts")
   const dialogRender = openedDialogs[0].component.setup()
-  const dialogText = collectVNodeText(dialogRender())
+  const dialogVNode = dialogRender()
+  const dialogText = collectVNodeText(dialogVNode)
   assert.ok(dialogText.includes("Quark Drive"))
   assert.ok(dialogText.includes("115 Drive"))
   assert.ok(dialogText.includes("Guangya Drive"))
@@ -213,6 +214,42 @@ test("cloud plugin registers complete English translations covering manifest, se
   assert.ok(dialogText.includes("Storage"))
   assert.ok(dialogText.includes("Refresh"))
   assert.ok(dialogText.includes("Sign Out"))
+  assert.ok(dialogText.includes("Sync videos"))
+
+  // Verify folder picker loading renders icon-only Loading without visible text
+  const findVNode = (node, pred) => {
+    if (!node || typeof node !== "object") return null
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findVNode(child, pred)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (pred(node)) return node
+    if (node.children) {
+      const ch = typeof node.children === "function" ? node.children() : node.children
+      return findVNode(ch, pred)
+    }
+    return null
+  }
+  const syncBtn = findVNode(
+    dialogVNode,
+    (n) => n.type?.name === "Button" && collectVNodeText(n).includes("Sync videos")
+  )
+  assert.ok(syncBtn?.props?.onClick, "Sync videos button must have onClick handler")
+  syncBtn.props.onClick()
+  const loadingFolderTree = dialogRender()
+  const folderState = findVNode(
+    loadingFolderTree,
+    (n) => typeof n.props?.class === "string" && n.props.class.includes("cloud-folder-state")
+  )
+  assert.ok(folderState, "folder loading state must render")
+  assert.equal(collectVNodeText(folderState).trim(), "", "folder loading must render icon only without visible text")
+  assert.ok(
+    findVNode(folderState, (n) => n.type?.name === "Loading"),
+    "folder loading must include Loading icon component"
+  )
 
   // Verify backend message & detail helpers
   assert.equal(localizeAccountDetail("VIP 用户 · 1.2GB / 10TB", translateEn), "VIP · 1.2GB / 10TB")
@@ -227,5 +264,17 @@ test("cloud plugin registers complete English translations covering manifest, se
   assert.equal(
     localizeBackendMessage("网盘搜索源暂时不可用（Melost HTTP 502）", translateEn),
     "Cloud search sources are temporarily unavailable (Melost HTTP 502)"
+  )
+  assert.equal(
+    localizeBackendMessage("正在扫描目录 (2/5)：电影", translateEn),
+    "Scanning folder (2/5): 电影"
+  )
+  assert.equal(
+    localizeBackendMessage("正在同步 (3/10)：沙丘2", translateEn),
+    "Syncing (3/10): 沙丘2"
+  )
+  assert.equal(
+    localizeBackendMessage("夸克网盘中的同步文件已被删除，请重新同步目录后再播放", translateEn),
+    "The synced file in Quark Drive was deleted. Please re-sync the folder before playing."
   )
 })

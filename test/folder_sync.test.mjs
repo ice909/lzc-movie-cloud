@@ -808,3 +808,54 @@ test("account dialog folder picker browses folders, disables root sync, starts s
 
   reg.dispose()
 })
+
+test("syncFolder groups compact hyphenated TV episodes into a single show folder with Season 01", async () => {
+  const h = createBackendHarness({
+    async fetchImpl(url) {
+      const u = new URL(String(url))
+      if (u.pathname.endsWith("/file/sort")) {
+        const pdir = u.searchParams.get("pdir_fid")
+        if (pdir === "dir_tv_root") {
+          return makeJsonResp({
+            code: 0,
+            data: {
+              list: [{ dir: true, fid: "dir_afxc2", file_name: "案发现场2 (2007)" }],
+            },
+          })
+        }
+        if (pdir === "dir_afxc2") {
+          return makeJsonResp({
+            code: 0,
+            data: {
+              list: [
+                { dir: false, fid: "af_35", file_name: "案发现场2-35烈性杀手 (2007).mp4", size: 800_000_000 },
+                { dir: false, fid: "af_19", file_name: "案发现场2-19狂犬之灾 (2007).mp4", size: 800_000_000 },
+                { dir: false, fid: "af_20", file_name: "案发现场2-20电话玄机 (2007).mp4", size: 800_000_000 },
+                { dir: false, fid: "af_21", file_name: "案发现场2-21四合院麻将 (2007).mp4", size: 800_000_000 },
+                { dir: false, fid: "af_22", file_name: "案发现场2-22名车之殇 (2007).mp4", size: 800_000_000 },
+              ],
+            },
+          })
+        }
+        return makeJsonResp({ code: 0, data: { list: [] } })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    },
+  })
+
+  h.kvUser.set("account:v2:quark", { cookie: "k=v", userId: "u_af", nickname: "QuarkUser" })
+  const summary = await h.plugin.jobs.syncFolder.run({
+    jobRunId: "sync-compact-tv",
+    input: { mode: "sync", provider: "quark", folderId: "dir_tv_root", folderName: "剧集" },
+  })
+  assert.equal(summary.syncedGroups, 1)
+  assert.equal(summary.syncedFiles, 5)
+  const strmPaths = [...h.fsTree.keys()].sort()
+  assert.deepEqual(strmPaths, [
+    "云盘影视/夸克网盘/案发现场2 (2007)/Season 01/案发现场2 S01E19.strm",
+    "云盘影视/夸克网盘/案发现场2 (2007)/Season 01/案发现场2 S01E20.strm",
+    "云盘影视/夸克网盘/案发现场2 (2007)/Season 01/案发现场2 S01E21.strm",
+    "云盘影视/夸克网盘/案发现场2 (2007)/Season 01/案发现场2 S01E22.strm",
+    "云盘影视/夸克网盘/案发现场2 (2007)/Season 01/案发现场2 S01E35.strm",
+  ])
+})

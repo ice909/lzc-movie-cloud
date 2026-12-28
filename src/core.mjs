@@ -7,27 +7,27 @@ export const PROVIDER_LABELS = {
 }
 
 export const DEFAULT_TG_CHANNELS = [
+  "Quark_Movies",
   "Lsp115",
-  "Channel_Shares_115",
-  "vip115hot",
-  "regeng115",
-  "gimy115iso",
   "regengguangya",
+  "yunpanquark",
+  "Channel_Shares_115",
   "pan_guangya",
+  "QukanMovie",
+  "vip115hot",
   "guangyapan_episode",
+  "FLMdongtianfudi",
+  "regeng115",
   "guangya_hdhive",
-  "guangyapindao",
-  "guangyaya2026",
   "dianying4k",
-  "guoman4K",
+  "gimy115iso",
+  "guangyapindao",
   "SharePanFilms",
+  "guoman4K",
+  "guangyaya2026",
   "Netdisk_Movies",
   "tgsearchers7",
   "Aliyun_4K_Movies",
-  "Quark_Movies",
-  "yunpanquark",
-  "FLMdongtianfudi",
-  "QukanMovie",
   "movielover8888_film3",
   "seedhub_pro",
 ]
@@ -227,6 +227,12 @@ const RE_BRACKET_NOISE =
   /^(?:\d{4}|\d+(?:\.\d+)?\s*[GMK]B?|(?:4K|2160P|1080P|720P|UHD|FHD|REMUX|HDR\d*\+?|DV|原盘|蓝光|高码|纯净版|未删减|国内电影|欧美电影|日韩电影|国语|粤语|国英|国粤|双语|多音轨|外挂|内封|中字|字幕|全\d+集).*)$/i
 const RE_SEASON_SUFFIX =
   /(?:\s*第\s*[一二三四五六七八九十两\d]+\s*[季期部].*|\s*Season\s*\d+.*|\s*[一二三四五六七八九十两\d]*季合集.*|\s*全\s*[一二三四五六七八九十两\d]+\s*季.*|\s*\d+\s*部合集.*|\s*真人版.*|\s*合集.*)$/i
+const RE_MULTI_DISC_PREFIX_END = /(?:^|[\s._\-])(?:cd|disc|part|pt)$/i
+const RE_CODEC_OR_SEASON_PREFIX_END = /(?:^|[\s._\-])(?:h|x|s|season|ep?|第)$/i
+const RE_EXPLICIT_MOVIE_COLLECTION_HINT = /(?:电影|部曲|全?\d+\s*部(?:合集|电影)?)/i
+const RE_GENERIC_SERIES_HINT =
+  /^(?:(?:夸克|115|光鸭)?(?:网盘)?(?:分享链接?|转存|资源|合集|文件)|懒猫影视转存|云盘影视|影视|电影|剧集|电视剧|连续剧|网剧|短剧|国产剧|港剧|台剧|韩剧|日剧|美剧|英剧|泰剧|动漫|动画|番剧|综艺|纪录片|视频|新建文件夹)$/i
+const RESOLUTION_NUMS = new Set([360, 480, 720, 1080, 2160])
 
 export function isSpamAdFile(filename, relDir = "") {
   const name = String(filename || "")
@@ -590,6 +596,164 @@ export function parseSeasonEpisode(filename, relDir = "") {
   return { season, episode }
 }
 
+function extractPrefixEpisodeCandidatesForStem(rawStem) {
+  const stem = String(rawStem || "").trim()
+  if (!stem || RE_DATE_STAMP_FILE.test(stem)) return []
+  const candidates = []
+  const seenKeys = new Set()
+
+  const addCandidate = (prefixRaw, sepKind, numStr, afterChar) => {
+    const prefix = String(prefixRaw || "").replace(/[\s._\-]+$/g, "").trim()
+    if (!prefix || [...prefix].length < 2) return
+    if (RE_MULTI_DISC_PREFIX_END.test(prefix) || RE_CODEC_OR_SEASON_PREFIX_END.test(prefix)) return
+    if (afterChar && /^[pPkKfFgGmMbBxXiI\d]/.test(afterChar)) return
+    const ep = Number(numStr)
+    if (!Number.isInteger(ep) || ep <= 0 || ep > 2000) return
+    if (ep >= 1900 && ep <= 2099) return
+    const isZeroPadded = numStr.length >= 2 && numStr.startsWith("0")
+    const normPrefix = prefix.toLowerCase().replace(/[\s._\-]+/g, " ")
+    const bucketKey = `${sepKind}|${normPrefix}`
+    if (seenKeys.has(bucketKey)) return
+    seenKeys.add(bucketKey)
+    candidates.push({ bucketKey, prefix, sepKind, ep, isZeroPadded })
+  }
+
+  // 1. Separated: "<prefix><sep><digits><boundary or CJK>"
+  // e.g. "案发现场2-35烈性杀手", "重案六组_01大案", "大明王朝-1566-01", "亮剑 - 01"
+  for (const m of stem.matchAll(/([\s._\-]+)(\d{1,4})(?=$|[\s._\-()（）[\]【】]|[\u4e00-\u9fff])/g)) {
+    const idx = m.index ?? 0
+    if (idx <= 0) continue
+    const prefixRaw = stem.slice(0, idx)
+    const numStr = m[2]
+    const afterChar = stem.slice(idx + m[0].length, idx + m[0].length + 1)
+    addCandidate(prefixRaw, "sep", numStr, afterChar)
+  }
+
+  // 2. Attached (no separator): "<prefix ending in non-digit><digits><boundary or CJK>"
+  // e.g. "亮剑01", "西游记01猴王初问世", "狂飙01.1080p"
+  for (const m of stem.matchAll(/([^\d\s._\-])(\d{1,4})(?=$|[\s._\-()（）[\]【】]|[\u4e00-\u9fff])/g)) {
+    const idx = m.index ?? 0
+    const prefixRaw = stem.slice(0, idx + 1)
+    const numStr = m[2]
+    const afterChar = stem.slice(idx + m[0].length, idx + m[0].length + 1)
+    addCandidate(prefixRaw, "attached", numStr, afterChar)
+  }
+
+  return candidates
+}
+
+function selectBestPrefixEpisodeBucket(sliceVideos, hintTitle = "") {
+  if (!Array.isArray(sliceVideos) || sliceVideos.length < 2) return null
+  const buckets = new Map()
+
+  for (const video of sliceVideos) {
+    const name = String(video?.filename || video?.name || "")
+    const stem = fileStem(name)
+    const fileYear = extractBestYear(stem)
+    const cands = extractPrefixEpisodeCandidatesForStem(stem)
+    for (const c of cands) {
+      let bucket = buckets.get(c.bucketKey)
+      if (!bucket) {
+        bucket = {
+          prefix: c.prefix,
+          sepKind: c.sepKind,
+          entries: [],
+          distinctEps: new Set(),
+          fileYears: new Set(),
+          hasZeroPadded: false,
+          maxEp: 0,
+        }
+        buckets.set(c.bucketKey, bucket)
+      }
+      bucket.entries.push({ video, ep: c.ep })
+      bucket.distinctEps.add(c.ep)
+      if (fileYear > 0) bucket.fileYears.add(fileYear)
+      if (c.isZeroPadded) bucket.hasZeroPadded = true
+      if (c.ep > bucket.maxEp) bucket.maxEp = c.ep
+    }
+  }
+
+  const seriesCue = isSeriesCue(hintTitle)
+  const movieCollectionHint = !seriesCue && RE_EXPLICIT_MOVIE_COLLECTION_HINT.test(String(hintTitle || ""))
+  let best = null
+
+  for (const bucket of buckets.values()) {
+    if (bucket.distinctEps.size < 2) continue
+    if ([...bucket.distinctEps].every((ep) => RESOLUTION_NUMS.has(ep))) continue
+    if (bucket.fileYears.size >= 2) continue
+    if (bucket.entries.length * 2 < sliceVideos.length && bucket.entries.length < 4) continue
+    if (movieCollectionHint && !bucket.hasZeroPadded) continue
+
+    const confidentSeries =
+      seriesCue ||
+      bucket.hasZeroPadded ||
+      bucket.distinctEps.size >= 5 ||
+      (bucket.sepKind === "sep" && bucket.maxEp >= 5 && bucket.entries.length >= 2)
+    if (!confidentSeries) continue
+
+    if (
+      !best ||
+      bucket.distinctEps.size > best.distinctEps.size ||
+      (bucket.distinctEps.size === best.distinctEps.size &&
+        bucket.sepKind === "sep" &&
+        best.sepKind !== "sep") ||
+      (bucket.distinctEps.size === best.distinctEps.size &&
+        bucket.sepKind === best.sepKind &&
+        bucket.prefix.length > best.prefix.length)
+    ) {
+      best = bucket
+    }
+  }
+
+  return best
+}
+
+export function inferGroupPrefixEpisodes(videos, hintTitle = "") {
+  const matched = new Map()
+  if (!Array.isArray(videos) || videos.length < 2) {
+    return { matched, commonPrefix: "", count: 0 }
+  }
+
+  const hintSeason = extractSeasonFromText(hintTitle)
+  const byDir = new Map()
+  for (const v of videos) {
+    const dirKey = String(v?.relDir || "").trim()
+    if (!byDir.has(dirKey)) byDir.set(dirKey, [])
+    byDir.get(dirKey).push(v)
+  }
+
+  let bestPrefix = ""
+  let bestPrefixCount = 0
+
+  const applyBucket = (bucket) => {
+    if (!bucket) return
+    if (bucket.entries.length > bestPrefixCount) {
+      bestPrefix = bucket.prefix
+      bestPrefixCount = bucket.entries.length
+    }
+    for (const { video, ep } of bucket.entries) {
+      const season =
+        extractSeasonFromText(video?.filename || video?.name || "") ||
+        extractSeasonFromText(video?.relDir || "") ||
+        hintSeason ||
+        1
+      matched.set(video, { season, episode: ep })
+    }
+  }
+
+  for (const sliceVideos of byDir.values()) {
+    if (sliceVideos.length >= 2) {
+      applyBucket(selectBestPrefixEpisodeBucket(sliceVideos, hintTitle))
+    }
+  }
+
+  if (matched.size === 0) {
+    applyBucket(selectBestPrefixEpisodeBucket(videos, hintTitle))
+  }
+
+  return { matched, commonPrefix: bestPrefix, count: matched.size }
+}
+
 export function extractMovieIdentityForVideo(video) {
   const origName = String(video?.filename || video?.name || "").trim()
   const relDir = String(video?.relDir || "").trim()
@@ -806,9 +970,22 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
     }
   }
 
+  const nonBonusVideos = scanned.filter((s) => !s.isBonus).map((s) => s.video)
+  const prefixSource = nonBonusVideos.length > 0 ? nonBonusVideos : videos
+  const prefixMatch =
+    strongEpisodes === 0 ? inferGroupPrefixEpisodes(prefixSource, hintTitle) : { matched: new Map(), commonPrefix: "", count: 0 }
+  const prefixEpisodes = prefixMatch.count
+  const episodeOverrides = prefixMatch.matched.size > 0 ? prefixMatch.matched : null
+
   // 2. Multi-movie collection detection (e.g. Spider-Man 6-movie boxset)
   let isMovieCollection = false
-  if (strongEpisodes === 0 && delimitedEpisodes < 2 && dateStampedFiles < 2 && videos.length >= 2) {
+  if (
+    strongEpisodes === 0 &&
+    delimitedEpisodes < 2 &&
+    prefixEpisodes < 2 &&
+    dateStampedFiles < 2 &&
+    videos.length >= 2
+  ) {
     if (distinctYears.size >= 2) {
       isMovieCollection = true
     } else if (bareEpisodes === 0 && distinctMovieKeys.size >= 2 && !isSeriesCue(hintTitle)) {
@@ -816,12 +993,11 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
     }
   }
   if (isMovieCollection) {
-    const nonBonus = scanned.filter((s) => !s.isBonus).map((s) => s.video)
     return {
       mode: "movie_collection",
       cleanedHint,
       hintYear: cleanedHintObj.year,
-      videos: nonBonus.length > 0 ? nonBonus : videos,
+      videos: nonBonusVideos.length > 0 ? nonBonusVideos : videos,
     }
   }
 
@@ -829,6 +1005,7 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
   const isTV =
     strongEpisodes > 0 ||
     delimitedEpisodes >= 2 ||
+    prefixEpisodes >= 2 ||
     dateStampedFiles >= 2 ||
     bareEpisodes >= 2 ||
     (bareEpisodes > 0 && isSeriesCue(hintTitle)) ||
@@ -839,15 +1016,22 @@ export function classifyTransferVideos(hintTitle, rawVideos) {
     preferredYear = fileYear
   }
 
-  const nonBonus = scanned.filter((s) => !s.isBonus).map((s) => s.video)
-  const effectiveVideos = nonBonus.length > 0 ? nonBonus : videos
+  const effectiveVideos = nonBonusVideos.length > 0 ? nonBonusVideos : videos
+  const prefixCleanedTitle = prefixMatch.commonPrefix
+    ? cleanMediaTitle(prefixMatch.commonPrefix).title || prefixMatch.commonPrefix
+    : ""
+  let effectiveHint = cleanedHint
+  if (isTV && prefixCleanedTitle && (!effectiveHint || RE_GENERIC_SERIES_HINT.test(effectiveHint))) {
+    effectiveHint = prefixCleanedTitle
+  }
 
   return {
     mode: isTV ? "tv" : "movie",
-    cleanedHint: cleanedHint || fallbackFileTitle,
+    cleanedHint: effectiveHint || fallbackFileTitle,
     fallbackFileTitle,
     preferredYear,
     videos: effectiveVideos,
+    ...(episodeOverrides ? { episodeOverrides } : {}),
   }
 }
 
@@ -935,6 +1119,191 @@ export function formatCapacitySummary(usedBytes, totalBytes) {
   if (!Number.isFinite(total) || total <= 0) return ""
   const used = Math.max(0, Number(usedBytes || 0))
   return `${formatByteSize(used)} / ${formatByteSize(total)}`
+}
+
+const QUOTA_MIN_TRANSFER_FREE_BYTES = 512 * 1024 * 1024
+
+export function isSpaceErrorText(msg) {
+  return /容量|空间|space|capacity|quota|storage.*full|insufficient|exceed/i.test(String(msg || ""))
+}
+
+export function checkDriveSpaceEnough(providerName, quota, requiredBytes = 0) {
+  if (!quota || !(Number(quota.totalBytes) > 0)) return
+  const total = Number(quota.totalBytes)
+  const used = Math.max(0, Number(quota.usedBytes) || 0)
+  const free =
+    quota.freeBytes !== undefined && quota.freeBytes !== null && Number(quota.freeBytes) >= 0
+      ? Number(quota.freeBytes)
+      : Math.max(0, total - used)
+  const req = Math.max(0, Number(requiredBytes) || 0)
+  if (free < QUOTA_MIN_TRANSFER_FREE_BYTES) {
+    throw new Error(
+      `${providerName}剩余空间不足（已用 ${formatByteSize(used)} / ${formatByteSize(total)}，仅剩 ${formatByteSize(free)}），请先清理网盘空间并清空回收站，或切换其他网盘片源`
+    )
+  }
+  if (req > 0 && req > free) {
+    throw new Error(
+      `${providerName}剩余空间不足：当前片源至少需要 ${formatByteSize(req)}，但仅剩 ${formatByteSize(free)}（已用 ${formatByteSize(used)} / ${formatByteSize(total)}），请先清理网盘空间并清空回收站，或切换其他网盘片源`
+    )
+  }
+}
+
+export function formatSpaceFailureError(providerName, quota, rawMsg = "") {
+  if (quota && Number(quota.totalBytes) > 0) {
+    const total = Number(quota.totalBytes)
+    const used = Math.max(0, Number(quota.usedBytes) || 0)
+    const free =
+      quota.freeBytes !== undefined && quota.freeBytes !== null && Number(quota.freeBytes) >= 0
+        ? Number(quota.freeBytes)
+        : Math.max(0, total - used)
+    return `${providerName}剩余空间不足（已用 ${formatByteSize(used)} / ${formatByteSize(total)}，仅剩 ${formatByteSize(free)}），请清理或扩容后再试`
+  }
+  return rawMsg && !/capacity\s*limit/i.test(rawMsg)
+    ? `${providerName}剩余空间不足（${rawMsg}），请清理或扩容后再试`
+    : `${providerName}剩余空间不足，请清理或扩容后再试`
+}
+
+const RE_MISMATCH_GENERIC_STEM =
+  /^(?:\d{1,4}|ep?\d{1,4}|s\d{1,2}e\d{1,4}|第?\d{1,4}[集话期]?|正片|完整版|未删减版?|蓝光|原盘|高码|高清|超清|国语|粤语|中字|movie|video|film|feature|main|disc\s*\d*|part\s*\d*|cd\s*\d*)$/i
+const RE_MISMATCH_EPISODE = /(?:^|[^a-z0-9])(?:s\d{1,2}e\d{1,4}|ep\d{1,4})(?:$|[^a-z0-9])|第\s*\d+\s*[集话]/i
+const RE_MISMATCH_COLLECTION_OR_TV =
+  /(?:合集|系列|部曲|全集|打包|\d+\s*[-~至+]\s*\d+|第\s*[一二三四五六七八九十两\d]+\s*[季集话期]|全\s*\d+\s*[集话季期]|Season\s*\d+|(?:^|[^A-Za-z0-9])S\d{1,2}(?:E\d{1,4}|[-~至]S?\d{1,2}|$|[^A-Za-z0-9])|电视剧|剧集|美剧|韩剧|日剧|国产剧|综艺|番剧)/i
+const MISMATCH_LATIN_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "part", "movie", "film", "vol", "episode",
+  "edition", "cut", "uncut", "remastered", "extended", "directors", "director", "bluray",
+  "remux", "uhd", "hdr", "dovi", "web", "webrip", "hdtv", "x264", "x265", "hevc", "dts",
+  "atmos", "truehd", "aac", "mp4", "mkv",
+])
+
+export function hasCJKChar(s) {
+  return /[\u4e00-\u9fff]/.test(String(s || ""))
+}
+
+export function hasSharedCJKBigram(a, b) {
+  const cjkA = String(a || "").replace(/[^\u4e00-\u9fff]/g, "")
+  const cjkB = String(b || "").replace(/[^\u4e00-\u9fff]/g, "")
+  if (cjkA.length < 2 || cjkB.length < 2) return false
+  for (let i = 0; i <= cjkA.length - 2; i++) {
+    if (cjkB.includes(cjkA.slice(i, i + 2))) return true
+  }
+  return false
+}
+
+function extractLatinWords(s) {
+  const matches = String(s || "").toLowerCase().match(/[a-z]{2,}/g)
+  if (!matches) return []
+  const out = []
+  for (const w of matches) {
+    if (w.length >= 3 && !MISMATCH_LATIN_STOPWORDS.has(w) && !out.includes(w)) {
+      out.push(w)
+    }
+  }
+  return out
+}
+
+function extractLatinInitials(s) {
+  const words = String(s || "").toLowerCase().match(/[a-z0-9]+/g)
+  if (!words || words.length < 2) return []
+  const full = words.map((w) => w[0]).join("")
+  const noStop = words
+    .filter((w) => w !== "the" && w !== "of" && w !== "and" && w !== "a" && w !== "an")
+    .map((w) => w[0])
+    .join("")
+  const out = []
+  if (full.length >= 3) out.push(full)
+  if (noStop.length >= 3 && noStop !== full) out.push(noStop)
+  return out
+}
+
+// Conservatively detects unmistakable bait-and-switch / wrong-movie files inside a single-movie share
+// (e.g. "M.Butterfly.1993.mp4" inside "华尔街之狼 (2013)"), without rejecting obfuscated/episode/initialism files.
+export function isVideoFilenameMismatch(fileName, expected) {
+  if (!fileName || !expected) return false
+  if (String(expected.mediaType || "").toLowerCase() === "tv") return false
+  const rawShareTitle = String(expected.rawTitle || expected.title || "")
+  if (RE_MISMATCH_COLLECTION_OR_TV.test(rawShareTitle)) return false
+
+  const stem = fileStem(fileName)
+  if (!stem || RE_MISMATCH_EPISODE.test(stem)) return false
+  const { title: fClean, year: fYear } = cleanMediaTitle(stem)
+  if (!fClean || RE_MISMATCH_GENERIC_STEM.test(fClean.trim())) return false
+
+  const normFClean = fClean.toLowerCase().replace(/[\s._\-:：·]+/g, "")
+  const normStem = stem.toLowerCase().replace(/[\s._\-:：·]+/g, "")
+  if (normFClean.length < 2 || RE_MISMATCH_GENERIC_STEM.test(normFClean)) return false
+
+  const expTitlePool = []
+  const pushExp = (v) => {
+    const s = String(v || "").trim()
+    if (s && !expTitlePool.includes(s)) expTitlePool.push(s)
+  }
+  pushExp(expected.title)
+  pushExp(expected.originalTitle)
+  pushExp(expected.englishTitle)
+  if (expected.rawTitle) pushExp(cleanMediaTitle(expected.rawTitle).title)
+  if (Array.isArray(expected.aliasQueries)) {
+    for (const a of expected.aliasQueries) pushExp(a)
+  }
+  if (expTitlePool.length === 0) return false
+
+  const expYears = []
+  const pushYear = (y) => {
+    const n = Number(y || 0)
+    if (n >= 1900 && !expYears.includes(n)) expYears.push(n)
+  }
+  pushYear(expected.year)
+  if (expected.rawTitle) pushYear(extractBestYear(expected.rawTitle))
+
+  const expLatinWords = []
+  const expInitials = []
+  let hasExpCJK = false
+  for (const t of expTitlePool) {
+    const normT = t.toLowerCase().replace(/[\s._\-:：·]+/g, "")
+    if (normT.length >= 2 && (normStem.includes(normT) || normT.includes(normFClean))) {
+      return false
+    }
+    if (hasCJKChar(t)) {
+      hasExpCJK = true
+      if (hasSharedCJKBigram(fClean, t)) return false
+    }
+    for (const w of extractLatinWords(t)) {
+      if (!expLatinWords.includes(w)) expLatinWords.push(w)
+    }
+    for (const ini of extractLatinInitials(t)) {
+      if (!expInitials.includes(ini)) expInitials.push(ini)
+    }
+  }
+
+  const fileLatinWords = extractLatinWords(fClean)
+  for (const w of fileLatinWords) {
+    if (expLatinWords.includes(w)) return false
+  }
+  for (const ini of expInitials) {
+    if (normFClean === ini || normFClean.startsWith(ini)) return false
+  }
+
+  // Rule A: Explicit release year contradiction (>= 3 years apart) with zero title/initialism overlap.
+  if (fYear >= 1900 && expYears.length > 0 && expYears.every((ey) => Math.abs(fYear - ey) >= 3)) {
+    return true
+  }
+
+  // Rule B1: Distinct CJK movie title in filename with zero 2-char CJK overlap against CJK target.
+  const fileCJK = fClean.replace(/[^\u4e00-\u9fff]/g, "")
+  if (hasExpCJK && fileCJK.length >= 2) {
+    return true
+  }
+
+  // Rule B2: Distinct multi-token Latin movie title with zero overlap against known Latin originalTitle.
+  if (!hasCJKChar(fClean) && expLatinWords.length > 0) {
+    const fileTokens = fClean.toLowerCase().match(/[a-z]+/g) || []
+    const hasSubstantialLatinWord = fileLatinWords.some((w) => w.length >= 4)
+    const yearMatches = fYear >= 1900 && expYears.some((ey) => Math.abs(fYear - ey) <= 1)
+    if (fileTokens.length >= 2 && hasSubstantialLatinWord && !yearMatches) {
+      return true
+    }
+  }
+
+  return false
 }
 
 const RE_CAPACITY_PAIR = /\d+(?:\.\d+)?\s*[KMGTPE]?B\s*\/\s*\d+(?:\.\d+)?\s*[KMGTPE]?B/i

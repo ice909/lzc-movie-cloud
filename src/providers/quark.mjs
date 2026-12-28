@@ -1,13 +1,18 @@
 import {
+  checkDriveSpaceEnough,
   cleanMediaTitle,
   fileExt,
   filterVideoFiles,
   formatCapacitySummary,
+  formatSpaceFailureError,
   hasArchiveFiles,
   hasISOFiles,
+  isSpaceErrorText,
   isVideoFilename,
+  isVideoFilenameMismatch,
   mergeCookieString,
   naturalCompare,
+  parseShareLink,
   sanitizePathSegment,
 } from "../core.mjs"
 import { qrCodeToSvgDataUri } from "../qrcode.mjs"
@@ -28,15 +33,18 @@ export function setQuarkCookieUpdater(fn) {
 
 async function quarkFetch(url, options = {}, cookie = "") {
   const resp = await host.fetch(url, options)
-  if (cookie && quarkCookieUpdater) {
+  if (cookie) {
     const setCookies = resp?.setCookies || resp?.headers?.setCookies?.() || []
     if (Array.isArray(setCookies) && setCookies.length > 0) {
       const merged = mergeCookieString(cookie, setCookies)
       if (merged && merged !== cookie) {
-        try {
-          quarkCookieUpdater(merged)
-        } catch {
-          // best-effort cookie refresh
+        resp._mergedCookie = merged
+        if (quarkCookieUpdater) {
+          try {
+            quarkCookieUpdater(merged)
+          } catch {
+            // best-effort cookie refresh
+          }
         }
       }
     }
@@ -268,37 +276,419 @@ export async function listQuarkFolders(account, parentFid = "0", preferredName =
   return folders
 }
 
-function normalizeQuarkWriteError(rawMessage, fallbackText, code = 0) {
+function normalizeQuarkWriteError(rawMessage, fallbackText, code = 0, quota = null) {
   const msg = String(rawMessage || "").trim()
-  if (
-    Number(code) === 41020 ||
-    /capacity\s*limit|space\s*limit|quota|容量不足|空间不足|容量已满|空间已满|超出容量/i.test(msg)
-  ) {
-    return "夸克网盘剩余空间不足，请清理或扩容后再试"
+  if (Number(code) === 41020 || isSpaceErrorText(msg)) {
+    return formatSpaceFailureError("夸克网盘", quota, msg)
   }
   return msg || fallbackText
+}
+
+const RE_LOW_PRIORITY_SUBDIR = /(?:字幕|sub|subtitle|海报|poster|花絮|extra|bonus|壁纸|预告|trailer|特典)/i
+
+function quarkShareDetailUrl(pwdId, stoken, pdirFid = "0", page = 1) {
+  return (
+    `${DRIVE_BASE}/share/sharepage/detail?pr=ucpro&fr=pc` +
+    `&pwd_id=${encodeURIComponent(pwdId)}` +
+    `&stoken=${encodeURIComponent(stoken)}` +
+    `&pdir_fid=${encodeURIComponent(pdirFid || "0")}` +
+    `&_page=${page}&_size=100&_fetch_share=1`
+  )
+}
+
+function quarkClassifyTokenFailure(out) {
+  const code = Number(out?.code || 0)
+  if (code === 41004 || code === 41008 || code === 41010 || code === 41011 || code === 41038) {
+    return false
+  }
+  const msg = String(out?.message || "")
+  for (const kw of ["失效", "不存在", "删除", "取消", "违规", "过期", "提取码", "没有被分享"]) {
+    if (msg.includes(kw)) return false
+  }
+  return null
+}
+
+export async function fetchQuarkQuota(cookie) {
+  const cleanCookie = String(cookie || "").trim()
+  if (!cleanCookie) return null
+  try {
+    const resp = await quarkFetch(
+      `${DRIVE_BASE}/member?pr=ucpro&fr=pc&fetch_subscribe=true`,
+      { headers: quarkHeaders(cleanCookie), timeoutMs: 4000 },
+      cleanCookie
+    )
+    if (!resp?.ok) return null
+    const data = await resp.json()
+    if (data?.code !== 0) return null
+    const total = Number(data?.data?.total_capacity || 0)
+    const used = Math.max(0, Number(data?.data?.use_capacity || 0))
+    if (!(total > 0)) return null
+    return {
+      totalBytes: total,
+      usedBytes: used,
+      freeBytes: Math.max(0, total - used),
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function deleteQuarkFiles(cookie, fids) {
+  const list = (Array.isArray(fids) ? fids : []).map((x) => String(x || "").trim()).filter((x) => x && x !== "0")
+  if (!cookie || list.length === 0) return false
+  try {
+    await quarkFetch(
+      `${DRIVE_BASE}/file/delete?pr=ucpro&fr=pc`,
+      {
+        method: "POST",
+        headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+        body: { action_type: 2, filelist: list, exclude_fids: [] },
+        timeoutMs: 4000,
+      },
+      cookie
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function readBatchSlotJson(slot) {
+  if (!slot || slot.error || !slot.ok) return null
+  try {
+    if (typeof slot.json === "function") return await slot.json()
+    if (typeof slot.text === "function") {
+      const txt = await slot.text()
+      return txt ? JSON.parse(txt) : null
+    }
+    if (slot.body) return JSON.parse(slot.body)
+  } catch {
+    return null
+  }
+  return null
+}
+
+// Bounded BFS probe over a Quark share tree before transfer to catch copyright-cleared empty shells,
+// folder-wrapped ISO/archive shares, and wrong-movie baits without creating folders in user's drive.
+export async function quarkProbeShareVideos(
+  pwdId,
+  stoken,
+  cookie,
+  initialRootItems = null,
+  maxDirChecks = 24,
+  timeoutMs = 3000,
+  expected = null
+) {
+  const limit = Math.max(1, maxDirChecks || 12)
+  let foundISO = false
+  let foundArchive = false
+  let mismatchedFile = ""
+  let estimatedBytes = 0
+  let checksDone = 0
+  let networkErr = false
+  const queue = []
+
+  const inspectList = (list) => {
+    let foundPlayable = false
+    const normalDirs = []
+    const lowPrioDirs = []
+    for (const e of list || []) {
+      if (!e) continue
+      if (e.dir) {
+        if (e.fid) {
+          if (RE_LOW_PRIORITY_SUBDIR.test(String(e.file_name || ""))) lowPrioDirs.push(String(e.fid))
+          else normalDirs.push(String(e.fid))
+        }
+        continue
+      }
+      const sz = Number(e.size || 0)
+      if (sz > 0) estimatedBytes += sz
+      const name = String(e.file_name || "")
+      if (isVideoFilename(name)) {
+        if (expected && isVideoFilenameMismatch(name, expected)) {
+          if (!mismatchedFile) mismatchedFile = name
+          continue
+        }
+        foundPlayable = true
+      } else {
+        const ext = fileExt(name)
+        if (ext === ".iso") foundISO = true
+        else if (ext === ".zip" || ext === ".rar" || ext === ".7z") foundArchive = true
+      }
+    }
+    for (const fid of normalDirs) queue.push(fid)
+    for (const fid of lowPrioDirs) queue.push(fid)
+    return foundPlayable
+  }
+
+  if (Array.isArray(initialRootItems)) {
+    if (inspectList(initialRootItems)) {
+      return { status: "playable", foundISO, foundArchive, mismatchedFile: "", estimatedBytes }
+    }
+  } else {
+    queue.push("0")
+  }
+
+  const headers = quarkHeaders(cookie)
+  while (queue.length > 0 && checksDone < limit) {
+    if (queue.length > 1) {
+      const batchSize = Math.min(8, queue.length, limit - checksDone)
+      const dirFids = queue.splice(0, batchSize)
+      checksDone += dirFids.length
+      let slots = null
+      try {
+        slots = await host.fetch(
+          dirFids.map((fid) => ({
+            url: quarkShareDetailUrl(pwdId, stoken, fid),
+            method: "GET",
+            headers,
+            timeoutMs,
+          }))
+        )
+      } catch {
+        networkErr = true
+        break
+      }
+      if (!Array.isArray(slots) || slots.length !== dirFids.length) {
+        networkErr = true
+        break
+      }
+      for (const slot of slots) {
+        const detResp = await readBatchSlotJson(slot)
+        if (!detResp || detResp.code !== 0) {
+          networkErr = true
+          continue
+        }
+        const list = detResp?.data?.list || []
+        if (inspectList(list)) {
+          return { status: "playable", foundISO, foundArchive, mismatchedFile: "", estimatedBytes }
+        }
+      }
+      continue
+    }
+
+    const dirFid = queue.shift()
+    checksDone += 1
+    try {
+      const resp = await quarkFetch(
+        quarkShareDetailUrl(pwdId, stoken, dirFid),
+        { headers, timeoutMs },
+        cookie
+      )
+      const detResp = await resp.json()
+      if (!resp.ok || !detResp || detResp.code !== 0) {
+        networkErr = true
+        break
+      }
+      const list = detResp?.data?.list || []
+      if (inspectList(list)) {
+        return { status: "playable", foundISO, foundArchive, mismatchedFile: "", estimatedBytes }
+      }
+    } catch {
+      networkErr = true
+      break
+    }
+  }
+
+  if (!networkErr && queue.length === 0) {
+    if (mismatchedFile) {
+      return { status: "mismatch", foundISO, foundArchive, mismatchedFile, estimatedBytes }
+    }
+    return { status: "empty", foundISO, foundArchive, mismatchedFile: "", estimatedBytes }
+  }
+  return { status: "unknown", foundISO, foundArchive, mismatchedFile, estimatedBytes }
+}
+
+// Parallel multi-share Quark liveness + empty-shell / wrong-movie BFS verifier using host.fetch([...]).
+export async function quarkBatchCheckSharesAlive(entries, cookie = "", onShareMeta = null) {
+  if (!Array.isArray(entries) || entries.length === 0) return []
+  const results = entries.map(() => null)
+  const tokenHeaders = { ...quarkHeaders(cookie), "Content-Type": "application/json" }
+  const detailHeaders = quarkHeaders(cookie)
+
+  const parsedEntries = []
+  for (let i = 0; i < entries.length; i++) {
+    const parsed = parseShareLink(entries[i]?.link || "", entries[i]?.password || "")
+    if (!parsed || parsed.provider !== "quark" || !parsed.shareId) {
+      results[i] = false
+      continue
+    }
+    parsedEntries.push({
+      idx: i,
+      pwdId: parsed.shareId,
+      pwd: parsed.password || "",
+      expected: entries[i]?.expected || null,
+    })
+  }
+  if (parsedEntries.length === 0) return results
+
+  const active = []
+  for (let start = 0; start < parsedEntries.length; start += 8) {
+    const slice = parsedEntries.slice(start, start + 8)
+    let slots = []
+    try {
+      slots = await host.fetch(
+        slice.map((item) => ({
+          url: `${DRIVE_BASE}/share/sharepage/token?pr=ucpro&fr=pc`,
+          method: "POST",
+          headers: tokenHeaders,
+          body: { pwd_id: item.pwdId, passcode: item.pwd },
+          timeoutMs: 2000,
+        }))
+      )
+    } catch {
+      continue
+    }
+    if (!Array.isArray(slots)) continue
+    for (let j = 0; j < slice.length; j++) {
+      const item = slice[j]
+      const out = await readBatchSlotJson(slots[j])
+      if (!out) continue
+      if (out.code === 0 && out?.data?.stoken) {
+        const shareTitleStr = String(out?.data?.title || "")
+        if (typeof onShareMeta === "function" && shareTitleStr) {
+          try {
+            onShareMeta(item.idx, shareTitleStr, "")
+          } catch {
+            // ignore callback errors
+          }
+        }
+        active.push({
+          idx: item.idx,
+          pwdId: item.pwdId,
+          stoken: out.data.stoken,
+          shareTitle: shareTitleStr,
+          expected: item.expected,
+          queue: ["0"],
+          checksDone: 0,
+          netErr: false,
+          sawMismatch: false,
+          done: false,
+        })
+      } else {
+        results[item.idx] = quarkClassifyTokenFailure(out)
+      }
+    }
+  }
+
+  const maxDirChecksPerShare = 14
+  const maxWaves = 6
+  for (let wave = 0; wave < maxWaves; wave++) {
+    const jobs = []
+    let progressed = true
+    while (jobs.length < 8 && progressed) {
+      progressed = false
+      for (const sh of active) {
+        if (jobs.length >= 8) break
+        if (sh.done || sh.queue.length === 0 || sh.checksDone >= maxDirChecksPerShare) continue
+        const fid = sh.queue.shift()
+        sh.checksDone += 1
+        jobs.push({ sh, fid })
+        progressed = true
+      }
+    }
+    if (jobs.length === 0) break
+
+    let slots = []
+    try {
+      slots = await host.fetch(
+        jobs.map((job) => ({
+          url: quarkShareDetailUrl(job.sh.pwdId, job.sh.stoken, job.fid),
+          method: "GET",
+          headers: detailHeaders,
+          timeoutMs: 2000,
+        }))
+      )
+    } catch {
+      break
+    }
+    if (!Array.isArray(slots)) break
+
+    for (let j = 0; j < jobs.length; j++) {
+      const sh = jobs[j].sh
+      if (sh.done) continue
+      const detResp = await readBatchSlotJson(slots[j])
+      if (!detResp || detResp.code !== 0) {
+        sh.netErr = true
+        continue
+      }
+      const list = detResp?.data?.list || []
+      let foundPlayable = false
+      let foundVideoName = ""
+      const normalDirs = []
+      const lowPrioDirs = []
+      for (const e of list) {
+        if (!e) continue
+        if (e.dir) {
+          if (e.fid) {
+            if (RE_LOW_PRIORITY_SUBDIR.test(String(e.file_name || ""))) lowPrioDirs.push(String(e.fid))
+            else normalDirs.push(String(e.fid))
+          }
+        } else {
+          const fname = String(e.file_name || "")
+          if (isVideoFilename(fname)) {
+            if (sh.expected && isVideoFilenameMismatch(fname, sh.expected)) {
+              sh.sawMismatch = true
+              continue
+            }
+            foundPlayable = true
+            foundVideoName = fname
+            break
+          }
+        }
+      }
+      if (foundPlayable) {
+        results[sh.idx] = true
+        sh.done = true
+        sh.queue = []
+        if (typeof onShareMeta === "function" && foundVideoName) {
+          try {
+            onShareMeta(sh.idx, sh.shareTitle || "", foundVideoName)
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        for (let k = normalDirs.length - 1; k >= 0; k--) sh.queue.unshift(normalDirs[k])
+        for (const fid of lowPrioDirs) sh.queue.push(fid)
+      }
+    }
+
+    for (const sh of active) {
+      if (!sh.done && !sh.netErr && sh.queue.length === 0) {
+        results[sh.idx] = sh.sawMismatch ? "mismatch" : false
+        sh.done = true
+      }
+    }
+  }
+
+  return results
 }
 
 async function ensureFolder(cookie, parentFid, dirName) {
   const cleanName = sanitizePathSegment(dirName, 80) || "懒猫影视转存"
   const listUrl = `${DRIVE_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(parentFid)}&_page=1&_size=200&_sort=file_name:asc`
-  const listResp = await host.fetch(listUrl, { headers: quarkHeaders(cookie) })
+  const listResp = await quarkFetch(listUrl, { headers: quarkHeaders(cookie) }, cookie)
   const listData = await listResp.json()
   const existing = (listData?.data?.list || []).find((f) => f.dir && f.file_name === cleanName)
   if (existing?.fid) return existing.fid
 
-  const createResp = await host.fetch(`${DRIVE_BASE}/file?pr=ucpro&fr=pc`, {
-    method: "POST",
-    headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
-    body: { pdir_fid: parentFid, file_name: cleanName, dir_path: "", dir_init_lock: false },
-  })
+  const createResp = await quarkFetch(
+    `${DRIVE_BASE}/file?pr=ucpro&fr=pc`,
+    {
+      method: "POST",
+      headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+      body: { pdir_fid: parentFid, file_name: cleanName, dir_path: "", dir_init_lock: false },
+    },
+    cookie
+  )
   const createData = await createResp.json()
   if (createResp.ok && createData?.data?.fid) {
     return createData.data.fid
   }
 
   // Re-check once in case folder already existed
-  const retryResp = await host.fetch(listUrl, { headers: quarkHeaders(cookie) })
+  const retryResp = await quarkFetch(listUrl, { headers: quarkHeaders(cookie) }, cookie)
   const retryData = await retryResp.json()
   const retryExisting = (retryData?.data?.list || []).find((f) => f.dir && f.file_name === cleanName)
   if (retryExisting?.fid) return retryExisting.fid
@@ -351,18 +741,27 @@ export async function listQuarkVideosRecursive(account, targetDirFid, maxDepth =
 }
 
 export async function transferQuarkShare(account, { shareId, password, rootDirName, title = "" }) {
-  const cookie = account.cookie
+  let cookie = account.cookie
+  const trackCookie = (resp) => {
+    if (resp?._mergedCookie) {
+      cookie = resp._mergedCookie
+      account.cookie = cookie
+    }
+    return resp
+  }
   const desiredRootName = sanitizePathSegment(rootDirName || "懒猫影视转存", 80) || "懒猫影视转存"
 
   // 1. Get share stoken
-  const stResp = await quarkFetch(
-    `${DRIVE_BASE}/share/sharepage/token?pr=ucpro&fr=pc`,
-    {
-      method: "POST",
-      headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
-      body: { pwd_id: shareId, passcode: password || "" },
-    },
-    cookie
+  const stResp = trackCookie(
+    await quarkFetch(
+      `${DRIVE_BASE}/share/sharepage/token?pr=ucpro&fr=pc`,
+      {
+        method: "POST",
+        headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+        body: { pwd_id: shareId, passcode: password || "" },
+      },
+      cookie
+    )
   )
   const stData = await stResp.json()
   const stoken = stData?.data?.stoken
@@ -377,9 +776,12 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
   // 2. List share root (paginated up to 10 pages x 100 items)
   const shareItems = []
   for (let page = 1; page <= 10; page++) {
-    const detailResp = await host.fetch(
-      `${DRIVE_BASE}/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=${encodeURIComponent(shareId)}&stoken=${encodeURIComponent(stoken)}&pdir_fid=0&_page=${page}&_size=100&_fetch_share=1`,
-      { headers: quarkHeaders(cookie) }
+    const detailResp = trackCookie(
+      await quarkFetch(
+        quarkShareDetailUrl(shareId, stoken, "0", page),
+        { headers: quarkHeaders(cookie) },
+        cookie
+      )
     )
     const detailData = await detailResp.json()
     const list = detailData?.data?.list || []
@@ -390,35 +792,57 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
     throw new Error("该分享已失效，文件已被分享者删除")
   }
 
-  // Pre-check pure ISO / archive shares before saving into user's Quark drive
-  let hasDirOrPlayable = false
-  let hasOnlyISO = false
-  let hasOnlyArchive = false
-  for (const item of shareItems) {
-    if (item.dir || isVideoFilename(item.file_name)) {
-      hasDirOrPlayable = true
-      break
-    }
-    const ext = fileExt(item.file_name)
-    if (ext === ".iso") hasOnlyISO = true
-    else if (ext === ".zip" || ext === ".rar" || ext === ".7z") hasOnlyArchive = true
+  // Deep pre-probe share tree before creating folders or transferring to catch
+  // copyright-cleared empty shells, folder-wrapped ISO/archive shares, and wrong-movie baits.
+  // Only enforce wrong-movie mismatch when an explicit non-generic title was requested (never on raw pasted links).
+  const explicitTitle = String(title || "").trim()
+  const hasExplicitTitle = Boolean(
+    explicitTitle && !/(?:分享链接|网盘资源|网盘分享)$/i.test(explicitTitle)
+  )
+  const expectedCleaned = hasExplicitTitle ? cleanMediaTitle(explicitTitle) : { title: "", year: 0 }
+  const transferExpected = expectedCleaned.title
+    ? { title: expectedCleaned.title, rawTitle: explicitTitle, year: expectedCleaned.year }
+    : null
+  const preProbe = await quarkProbeShareVideos(
+    shareId,
+    stoken,
+    cookie,
+    shareItems,
+    24,
+    3500,
+    transferExpected
+  )
+  if (preProbe.status === "mismatch") {
+    throw new Error(
+      `该夸克分享内的视频文件（${preProbe.mismatchedFile}）与目标影片不匹配，已自动拦截，请选择其他片源`
+    )
   }
-  if (!hasDirOrPlayable) {
-    if (hasOnlyISO) {
+  if (preProbe.status === "empty") {
+    if (preProbe.foundISO) {
       throw new Error("该夸克分享为蓝光原盘 ISO 镜像，不支持网盘直连流播，请选择 MP4 / MKV / REMUX 片源")
     }
-    if (hasOnlyArchive) {
+    if (preProbe.foundArchive) {
       throw new Error("该夸克分享为压缩包（.zip/.rar），不支持直接播放，请选择非压缩包片源")
     }
+    throw new Error("该夸克分享内没有可转存的视频文件（可能已被清理为空目录）")
   }
+
+  let rootFileBytes = 0
+  for (const item of shareItems) {
+    if (!item?.dir && Number(item?.size || 0) > 0) rootFileBytes += Number(item.size)
+  }
+  const estimatedShareBytes = Math.max(rootFileBytes, Number(preProbe?.estimatedBytes || 0))
+  const preQuota = await fetchQuarkQuota(cookie)
+  checkDriveSpaceEnough("夸克网盘", preQuota, estimatedShareBytes)
 
   // 3. Ensure /懒猫影视转存/<title>_<pwd6> isolated subfolder
   let rootFid = account.transferRootName === desiredRootName ? account.transferRootFid || "" : ""
   if (rootFid) {
     try {
-      const chkResp = await host.fetch(
+      const chkResp = await quarkFetch(
         `${DRIVE_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(rootFid)}&_page=1&_size=1`,
-        { headers: quarkHeaders(cookie) }
+        { headers: quarkHeaders(cookie) },
+        cookie
       )
       const chkData = await chkResp.json()
       if (!chkResp.ok || chkData?.code !== 0) rootFid = ""
@@ -442,8 +866,10 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
 
   // Reuse existing transferred videos if this isolated share folder already has them
   let existingVideos = []
+  let targetDirWasEmpty = true
   try {
     const existingFiles = await listQuarkFilesRecursive(account, targetDirFid)
+    if (existingFiles.length > 0) targetDirWasEmpty = false
     existingVideos = filterVideoFiles(existingFiles)
     if (existingVideos.length > 0) {
       let reusable =
@@ -463,6 +889,7 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
           targetDirFid,
           shareTitle,
           existingVideos,
+          targetDirWasEmpty: false,
         }
       }
     }
@@ -470,50 +897,105 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
     // proceed to save
   }
 
+  const cleanupEmptyTargetDir = async () => {
+    if (!targetDirWasEmpty || !targetDirFid || targetDirFid === rootFid || targetDirFid === "0") return
+    await deleteQuarkFiles(cookie, [targetDirFid])
+  }
+
+  const diagnoseQuarkTransferError = async (rawMsg, fallbackText, code = 0) => {
+    const msg = String(rawMsg || "").trim()
+    const isSpace = Number(code) === 41020 || isSpaceErrorText(msg)
+    if (!msg || msg === "未知错误" || isSpace) {
+      const freshQuota = await fetchQuarkQuota(cookie)
+      if (freshQuota && freshQuota.totalBytes > 0) {
+        if (isSpace || freshQuota.freeBytes < 300 * 1024 * 1024 * 1024) {
+          return formatSpaceFailureError("夸克网盘", freshQuota, msg)
+        }
+      }
+      if (isSpace) {
+        return formatSpaceFailureError("夸克网盘", null, msg)
+      }
+    }
+    return normalizeQuarkWriteError(msg, fallbackText, code)
+  }
+
   // 4. Save share files into isolated subfolder
-  const saveResp = await host.fetch(`${DRIVE_BASE}/share/sharepage/save?pr=ucpro&fr=pc`, {
-    method: "POST",
-    headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
-    body: {
-      fid_list: fidList,
-      fid_token_list: fidTokenList,
-      to_pdir_fid: targetDirFid,
-      pwd_id: shareId,
-      stoken,
-      pdir_fid: "0",
-      scene: "link",
+  const saveResp = await quarkFetch(
+    `${DRIVE_BASE}/share/sharepage/save?pr=ucpro&fr=pc`,
+    {
+      method: "POST",
+      headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+      body: {
+        fid_list: fidList,
+        fid_token_list: fidTokenList,
+        to_pdir_fid: targetDirFid,
+        pwd_id: shareId,
+        stoken,
+        pdir_fid: "0",
+        scene: "link",
+      },
     },
-  })
+    cookie
+  )
   const saveData = await saveResp.json()
   if (!saveResp.ok || saveData?.code !== 0) {
     if (existingVideos.length > 0) {
-      return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos }
+      return {
+        rootFid,
+        rootDirName: desiredRootName,
+        targetDirFid,
+        shareTitle,
+        existingVideos,
+        targetDirWasEmpty: false,
+      }
     }
-    throw new Error(normalizeQuarkWriteError(saveData?.message, "夸克转存提交失败", saveData?.code))
+    await cleanupEmptyTargetDir()
+    throw new Error(await diagnoseQuarkTransferError(saveData?.message, "夸克转存提交失败", saveData?.code))
   }
 
-  // 5. Poll save task (up to 30 retries x 600ms, matching original cloudhub)
+  // 5. Poll save task (up to 45 retries x 600ms = 27s for large TV folders, resilient to transient blips)
   const taskId = saveData?.data?.task_id
   if (taskId) {
-    for (let i = 0; i < 30; i++) {
-      const tResp = await host.fetch(
-        `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
-        { headers: quarkHeaders(cookie) }
-      )
-      const tData = await tResp.json()
-      if (tData?.data?.status === 2) break
-      if (tData?.data?.status === 3) {
-        if (existingVideos.length > 0) {
-          return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos }
-        }
-        throw new Error(
-          normalizeQuarkWriteError(
-            tData?.data?.message || tData?.message,
-            "夸克转存任务失败",
-            tData?.code
-          )
+    for (let i = 0; i < 45; i++) {
+      let fatalTaskErr = null
+      let taskDone = false
+      try {
+        const tResp = await quarkFetch(
+          `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+          { headers: quarkHeaders(cookie), timeoutMs: 4000 },
+          cookie
         )
+        const tData = await tResp.json()
+        const td = tData?.data || null
+        if (td?.status === 2) {
+          taskDone = true
+        } else if (td?.status === 3) {
+          if (existingVideos.length > 0) {
+            return {
+              rootFid,
+              rootDirName: desiredRootName,
+              targetDirFid,
+              shareTitle,
+              existingVideos,
+              targetDirWasEmpty: false,
+            }
+          }
+          const rawErr =
+            td?.message ||
+            td?.error_msg ||
+            td?.save_as?.message ||
+            tData?.message ||
+            (td?.code ? `code=${td.code}` : "")
+          await cleanupEmptyTargetDir()
+          fatalTaskErr = new Error(
+            await diagnoseQuarkTransferError(rawErr, "夸克转存任务失败", td?.code || tData?.code)
+          )
+        }
+      } catch {
+        // tolerate transient poll network blip and retry next tick
       }
+      if (fatalTaskErr) throw fatalTaskErr
+      if (taskDone) break
       host.sleep(600)
     }
   }
@@ -523,6 +1005,7 @@ export async function transferQuarkShare(account, { shareId, password, rootDirNa
     rootDirName: desiredRootName,
     targetDirFid,
     shareTitle,
+    targetDirWasEmpty,
   }
 }
 

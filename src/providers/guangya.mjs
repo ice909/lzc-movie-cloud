@@ -1,10 +1,14 @@
 import {
   cleanMediaTitle,
   filterVideoFiles,
+  formatCapacitySummary,
+  formatSpaceFailureError,
   hasArchiveFiles,
   hasISOFiles,
+  isSpaceErrorText,
   isVideoFilename,
   naturalCompare,
+  parseShareLink,
   sanitizePathSegment,
 } from "../core.mjs"
 import { qrCodeToSvgDataUri } from "../qrcode.mjs"
@@ -126,13 +130,23 @@ async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GU
   }
   const nickname = gyStr(me?.nickname) || gyStr(me?.name) || gyStr(me?.phone_number) || "光鸭用户"
   const userId = gyStr(me?.id) || gyStr(me?.sub)
+  const totalBytes = Math.max(
+    0,
+    gyInt(me?.totalCapacity) || gyInt(me?.total_capacity) || gyInt(me?.space_total) || 0
+  )
+  const usedBytes = Math.max(
+    0,
+    gyInt(me?.useCapacity) || gyInt(me?.used_capacity) || gyInt(me?.space_used) || 0
+  )
+  const capText = totalBytes > 0 ? formatCapacitySummary(usedBytes, totalBytes) : ""
   return {
     accessToken: token,
     refreshToken: rToken,
     clientId: cid,
     userId,
     nickname,
-    detail: "已授权",
+    detail: capText || "已授权",
+    ...(totalBytes > 0 ? { usedBytes, totalBytes } : {}),
     updatedAt: Date.now(),
   }
 }
@@ -331,7 +345,13 @@ async function ensureGuangyaDir(account, parentId, dirName) {
 
 export async function listGuangyaFilesRecursive(account, parentId, relDir = "", depth = 0, maxDepth = 6) {
   if (depth > maxDepth) return []
-  const entries = await listGuangyaDir(account, parentId)
+  let entries = []
+  try {
+    entries = await listGuangyaDir(account, parentId)
+  } catch (err) {
+    if (depth === 0) throw err
+    return []
+  }
   const out = []
   for (const e of entries) {
     if (e.isDir) {
@@ -462,11 +482,29 @@ export async function transferGuangyaShare(account, { shareId, password = "", ro
   }
 
   // 4. Restore share
-  const { data: restoreResp } = await guangyaAuthPost(account, "/userres/v1/restore_share", {
-    accessToken: shareToken,
-    fileIds,
-    parentId: targetDirId,
-  })
+  const gyQuota =
+    Number(account?.totalBytes || 0) > 0
+      ? {
+          totalBytes: Number(account.totalBytes),
+          usedBytes: Math.max(0, Number(account.usedBytes || 0)),
+          freeBytes: Math.max(0, Number(account.totalBytes) - Number(account.usedBytes || 0)),
+        }
+      : null
+  let restoreResp
+  try {
+    const out = await guangyaAuthPost(account, "/userres/v1/restore_share", {
+      accessToken: shareToken,
+      fileIds,
+      parentId: targetDirId,
+    })
+    restoreResp = out.data
+  } catch (err) {
+    const rawMsg = String(err?.message || err || "")
+    if (isSpaceErrorText(rawMsg)) {
+      throw new Error(formatSpaceFailureError("光鸭云盘", gyQuota, rawMsg))
+    }
+    throw err
+  }
   if (restoreResp?.error || (restoreResp?.msg && restoreResp.msg !== "success")) {
     if (existingVideos.length > 0) {
       return {
@@ -477,7 +515,11 @@ export async function transferGuangyaShare(account, { shareId, password = "", ro
         existingVideos,
       }
     }
-    throw new Error(`光鸭转存失败: ${restoreResp.error || restoreResp.msg}`)
+    const rawMsg = String(restoreResp.error || restoreResp.msg || "")
+    if (isSpaceErrorText(rawMsg)) {
+      throw new Error(formatSpaceFailureError("光鸭云盘", gyQuota, rawMsg))
+    }
+    throw new Error(`光鸭转存失败: ${rawMsg}`)
   }
 
   host.sleep(600)
@@ -489,17 +531,119 @@ export async function transferGuangyaShare(account, { shareId, password = "", ro
   }
 }
 
+export async function guangyaBatchCheckSharesAlive(entries, account = null) {
+  if (!Array.isArray(entries) || entries.length === 0) return []
+  const results = entries.map(() => null)
+  const valid = []
+  for (let i = 0; i < entries.length; i++) {
+    const parsed = parseShareLink(entries[i]?.link || "", entries[i]?.password || "")
+    if (!parsed || parsed.provider !== "guangya" || !parsed.shareId) {
+      results[i] = false
+      continue
+    }
+    valid.push({ idx: i, shareId: parsed.shareId, password: parsed.password || "" })
+  }
+  if (valid.length === 0) return results
+
+  const headers = {
+    ...gyHeaders(gyStr(account?.accessToken), gyStr(account?.clientId) || GUANGYA_CLIENT_ID),
+    "Content-Type": "application/json",
+  }
+  for (let start = 0; start < valid.length; start += 8) {
+    const slice = valid.slice(start, start + 8)
+    let slots = []
+    try {
+      slots = await host.fetch(
+        slice.map((x) => ({
+          url: `${API_BASE}/userres/v1/get_share_access_token`,
+          method: "POST",
+          headers,
+          body: x.password ? { shareId: x.shareId, password: x.password, pwd: x.password } : { shareId: x.shareId },
+          timeoutMs: 2500,
+        }))
+      )
+    } catch {
+      continue
+    }
+    if (!Array.isArray(slots)) continue
+    for (let j = 0; j < slice.length; j++) {
+      const slot = slots[j]
+      if (!slot || slot.error) continue
+      if (slot.status === 404) {
+        results[slice[j].idx] = false
+        continue
+      }
+      try {
+        const body =
+          typeof slot.json === "function"
+            ? await slot.json()
+            : slot.body
+              ? JSON.parse(slot.body)
+              : null
+        if (body?.data?.accessToken) {
+          results[slice[j].idx] = true
+        } else if (body && (body.error || (body.msg && body.msg !== "success"))) {
+          results[slice[j].idx] = false
+        }
+      } catch {
+        // leave unknown
+      }
+    }
+  }
+  return results
+}
+
 export async function getGuangyaDownloadUrl(account, fileId) {
-  const { data, updated } = await guangyaAuthPost(account, "/userres/v1/get_res_download_url", {
-    fileId,
-  })
-  const dlUrl = gyStr(data?.data?.signedURL)
-  if (!dlUrl) {
-    throw new Error(`光鸭未返回有效下载地址: ${data?.msg || "未知错误"}`)
+  let primaryErr = ""
+  let tokenUpdated = false
+  try {
+    const { data, updated } = await guangyaAuthPost(account, "/userres/v1/get_res_download_url", {
+      fileId,
+    })
+    if (updated) tokenUpdated = true
+    const dlUrl = gyStr(data?.data?.signedURL)
+    if (dlUrl) {
+      return {
+        url: dlUrl,
+        headers: { "User-Agent": GUANGYA_UA },
+        updatedAccount: tokenUpdated ? account : null,
+      }
+    }
+    primaryErr = gyStr(data?.msg) || gyStr(data?.error)
+  } catch (err) {
+    primaryErr = String(err?.message || err || "")
   }
-  return {
-    url: dlUrl,
-    headers: { "User-Agent": GUANGYA_UA },
-    updatedAccount: updated ? account : null,
+
+  // Fallback to Guangya's official VOD playback endpoint (supports large 4K/BluRay video files
+  // where web file-download rejects non-VIP file sizes).
+  try {
+    const { data: detail, updated: dUpd } = await guangyaAuthPost(
+      account,
+      "/userres/v1/file/get_file_detail",
+      { fileId }
+    )
+    if (dUpd) tokenUpdated = true
+    const info = detail?.data?.fileInfo || detail?.data || {}
+    const gcid = gyStr(info?.gcid)
+    if (gcid) {
+      const { data: vodResp, updated: vUpd } = await guangyaAuthPost(
+        account,
+        "/userres/v1/file/get_vod_download_url",
+        { fileId, gcid }
+      )
+      if (vUpd) tokenUpdated = true
+      const vodUrl = gyStr(vodResp?.data?.signedURL)
+      if (vodUrl) {
+        return {
+          url: vodUrl,
+          headers: { "User-Agent": GUANGYA_UA },
+          updatedAccount: tokenUpdated ? account : null,
+        }
+      }
+    }
+  } catch {
+    // fall through and surface the primary error
   }
+
+  throw new Error(`光鸭未返回有效下载地址: ${primaryErr || "未知错误"}`)
 }

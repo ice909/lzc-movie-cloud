@@ -31,27 +31,27 @@ var PROVIDER_LABELS = {
   guangya: "光鸭云盘"
 };
 var DEFAULT_TG_CHANNELS = [
+  "Quark_Movies",
   "Lsp115",
-  "Channel_Shares_115",
-  "vip115hot",
-  "regeng115",
-  "gimy115iso",
   "regengguangya",
+  "yunpanquark",
+  "Channel_Shares_115",
   "pan_guangya",
+  "QukanMovie",
+  "vip115hot",
   "guangyapan_episode",
+  "FLMdongtianfudi",
+  "regeng115",
   "guangya_hdhive",
-  "guangyapindao",
-  "guangyaya2026",
   "dianying4k",
-  "guoman4K",
+  "gimy115iso",
+  "guangyapindao",
   "SharePanFilms",
+  "guoman4K",
+  "guangyaya2026",
   "Netdisk_Movies",
   "tgsearchers7",
   "Aliyun_4K_Movies",
-  "Quark_Movies",
-  "yunpanquark",
-  "FLMdongtianfudi",
-  "QukanMovie",
   "movielover8888_film3",
   "seedhub_pro"
 ];
@@ -207,6 +207,11 @@ var RE_NON_ALNUM_KEY = /[\s._\-:：/\\()（）[\]【】'"?!？！,，·]+/g;
 var RE_BRACKET_CONTENT = /[\[【]([^\]】]+)[\]】]/g;
 var RE_BRACKET_NOISE = /^(?:\d{4}|\d+(?:\.\d+)?\s*[GMK]B?|(?:4K|2160P|1080P|720P|UHD|FHD|REMUX|HDR\d*\+?|DV|原盘|蓝光|高码|纯净版|未删减|国内电影|欧美电影|日韩电影|国语|粤语|国英|国粤|双语|多音轨|外挂|内封|中字|字幕|全\d+集).*)$/i;
 var RE_SEASON_SUFFIX = /(?:\s*第\s*[一二三四五六七八九十两\d]+\s*[季期部].*|\s*Season\s*\d+.*|\s*[一二三四五六七八九十两\d]*季合集.*|\s*全\s*[一二三四五六七八九十两\d]+\s*季.*|\s*\d+\s*部合集.*|\s*真人版.*|\s*合集.*)$/i;
+var RE_MULTI_DISC_PREFIX_END = /(?:^|[\s._\-])(?:cd|disc|part|pt)$/i;
+var RE_CODEC_OR_SEASON_PREFIX_END = /(?:^|[\s._\-])(?:h|x|s|season|ep?|第)$/i;
+var RE_EXPLICIT_MOVIE_COLLECTION_HINT = /(?:电影|部曲|全?\d+\s*部(?:合集|电影)?)/i;
+var RE_GENERIC_SERIES_HINT = /^(?:(?:夸克|115|光鸭)?(?:网盘)?(?:分享链接?|转存|资源|合集|文件)|懒猫影视转存|云盘影视|影视|电影|剧集|电视剧|连续剧|网剧|短剧|国产剧|港剧|台剧|韩剧|日剧|美剧|英剧|泰剧|动漫|动画|番剧|综艺|纪录片|视频|新建文件夹)$/i;
+var RESOLUTION_NUMS = /* @__PURE__ */ new Set([360, 480, 720, 1080, 2160]);
 function isSpamAdFile(filename, relDir = "") {
   const name = String(filename || "");
   const dir = String(relDir || "");
@@ -495,6 +500,124 @@ function extractSeasonEpisodeClassified(filename, relDir = "") {
   }
   return { season: dirSeason || 1, episode: 0, kind: "none" };
 }
+function extractPrefixEpisodeCandidatesForStem(rawStem) {
+  const stem = String(rawStem || "").trim();
+  if (!stem || RE_DATE_STAMP_FILE.test(stem)) return [];
+  const candidates = [];
+  const seenKeys = /* @__PURE__ */ new Set();
+  const addCandidate = (prefixRaw, sepKind, numStr, afterChar) => {
+    const prefix = String(prefixRaw || "").replace(/[\s._\-]+$/g, "").trim();
+    if (!prefix || [...prefix].length < 2) return;
+    if (RE_MULTI_DISC_PREFIX_END.test(prefix) || RE_CODEC_OR_SEASON_PREFIX_END.test(prefix)) return;
+    if (afterChar && /^[pPkKfFgGmMbBxXiI\d]/.test(afterChar)) return;
+    const ep = Number(numStr);
+    if (!Number.isInteger(ep) || ep <= 0 || ep > 2e3) return;
+    if (ep >= 1900 && ep <= 2099) return;
+    const isZeroPadded = numStr.length >= 2 && numStr.startsWith("0");
+    const normPrefix = prefix.toLowerCase().replace(/[\s._\-]+/g, " ");
+    const bucketKey = `${sepKind}|${normPrefix}`;
+    if (seenKeys.has(bucketKey)) return;
+    seenKeys.add(bucketKey);
+    candidates.push({ bucketKey, prefix, sepKind, ep, isZeroPadded });
+  };
+  for (const m of stem.matchAll(/([\s._\-]+)(\d{1,4})(?=$|[\s._\-()（）[\]【】]|[\u4e00-\u9fff])/g)) {
+    const idx = m.index ?? 0;
+    if (idx <= 0) continue;
+    const prefixRaw = stem.slice(0, idx);
+    const numStr = m[2];
+    const afterChar = stem.slice(idx + m[0].length, idx + m[0].length + 1);
+    addCandidate(prefixRaw, "sep", numStr, afterChar);
+  }
+  for (const m of stem.matchAll(/([^\d\s._\-])(\d{1,4})(?=$|[\s._\-()（）[\]【】]|[\u4e00-\u9fff])/g)) {
+    const idx = m.index ?? 0;
+    const prefixRaw = stem.slice(0, idx + 1);
+    const numStr = m[2];
+    const afterChar = stem.slice(idx + m[0].length, idx + m[0].length + 1);
+    addCandidate(prefixRaw, "attached", numStr, afterChar);
+  }
+  return candidates;
+}
+function selectBestPrefixEpisodeBucket(sliceVideos, hintTitle = "") {
+  if (!Array.isArray(sliceVideos) || sliceVideos.length < 2) return null;
+  const buckets = /* @__PURE__ */ new Map();
+  for (const video of sliceVideos) {
+    const name = String(video?.filename || video?.name || "");
+    const stem = fileStem(name);
+    const fileYear = extractBestYear(stem);
+    const cands = extractPrefixEpisodeCandidatesForStem(stem);
+    for (const c of cands) {
+      let bucket = buckets.get(c.bucketKey);
+      if (!bucket) {
+        bucket = {
+          prefix: c.prefix,
+          sepKind: c.sepKind,
+          entries: [],
+          distinctEps: /* @__PURE__ */ new Set(),
+          fileYears: /* @__PURE__ */ new Set(),
+          hasZeroPadded: false,
+          maxEp: 0
+        };
+        buckets.set(c.bucketKey, bucket);
+      }
+      bucket.entries.push({ video, ep: c.ep });
+      bucket.distinctEps.add(c.ep);
+      if (fileYear > 0) bucket.fileYears.add(fileYear);
+      if (c.isZeroPadded) bucket.hasZeroPadded = true;
+      if (c.ep > bucket.maxEp) bucket.maxEp = c.ep;
+    }
+  }
+  const seriesCue = isSeriesCue(hintTitle);
+  const movieCollectionHint = !seriesCue && RE_EXPLICIT_MOVIE_COLLECTION_HINT.test(String(hintTitle || ""));
+  let best = null;
+  for (const bucket of buckets.values()) {
+    if (bucket.distinctEps.size < 2) continue;
+    if ([...bucket.distinctEps].every((ep) => RESOLUTION_NUMS.has(ep))) continue;
+    if (bucket.fileYears.size >= 2) continue;
+    if (bucket.entries.length * 2 < sliceVideos.length && bucket.entries.length < 4) continue;
+    if (movieCollectionHint && !bucket.hasZeroPadded) continue;
+    const confidentSeries = seriesCue || bucket.hasZeroPadded || bucket.distinctEps.size >= 5 || bucket.sepKind === "sep" && bucket.maxEp >= 5 && bucket.entries.length >= 2;
+    if (!confidentSeries) continue;
+    if (!best || bucket.distinctEps.size > best.distinctEps.size || bucket.distinctEps.size === best.distinctEps.size && bucket.sepKind === "sep" && best.sepKind !== "sep" || bucket.distinctEps.size === best.distinctEps.size && bucket.sepKind === best.sepKind && bucket.prefix.length > best.prefix.length) {
+      best = bucket;
+    }
+  }
+  return best;
+}
+function inferGroupPrefixEpisodes(videos, hintTitle = "") {
+  const matched = /* @__PURE__ */ new Map();
+  if (!Array.isArray(videos) || videos.length < 2) {
+    return { matched, commonPrefix: "", count: 0 };
+  }
+  const hintSeason = extractSeasonFromText(hintTitle);
+  const byDir = /* @__PURE__ */ new Map();
+  for (const v of videos) {
+    const dirKey = String(v?.relDir || "").trim();
+    if (!byDir.has(dirKey)) byDir.set(dirKey, []);
+    byDir.get(dirKey).push(v);
+  }
+  let bestPrefix = "";
+  let bestPrefixCount = 0;
+  const applyBucket = (bucket) => {
+    if (!bucket) return;
+    if (bucket.entries.length > bestPrefixCount) {
+      bestPrefix = bucket.prefix;
+      bestPrefixCount = bucket.entries.length;
+    }
+    for (const { video, ep } of bucket.entries) {
+      const season = extractSeasonFromText(video?.filename || video?.name || "") || extractSeasonFromText(video?.relDir || "") || hintSeason || 1;
+      matched.set(video, { season, episode: ep });
+    }
+  };
+  for (const sliceVideos of byDir.values()) {
+    if (sliceVideos.length >= 2) {
+      applyBucket(selectBestPrefixEpisodeBucket(sliceVideos, hintTitle));
+    }
+  }
+  if (matched.size === 0) {
+    applyBucket(selectBestPrefixEpisodeBucket(videos, hintTitle));
+  }
+  return { matched, commonPrefix: bestPrefix, count: matched.size };
+}
 function extractMovieIdentityForVideo(video) {
   const origName = String(video?.filename || video?.name || "").trim();
   const relDir = String(video?.relDir || "").trim();
@@ -689,8 +812,13 @@ function classifyTransferVideos(hintTitle, rawVideos) {
       };
     }
   }
+  const nonBonusVideos = scanned.filter((s) => !s.isBonus).map((s) => s.video);
+  const prefixSource = nonBonusVideos.length > 0 ? nonBonusVideos : videos;
+  const prefixMatch = strongEpisodes === 0 ? inferGroupPrefixEpisodes(prefixSource, hintTitle) : { matched: /* @__PURE__ */ new Map(), commonPrefix: "", count: 0 };
+  const prefixEpisodes = prefixMatch.count;
+  const episodeOverrides = prefixMatch.matched.size > 0 ? prefixMatch.matched : null;
   let isMovieCollection = false;
-  if (strongEpisodes === 0 && delimitedEpisodes < 2 && dateStampedFiles < 2 && videos.length >= 2) {
+  if (strongEpisodes === 0 && delimitedEpisodes < 2 && prefixEpisodes < 2 && dateStampedFiles < 2 && videos.length >= 2) {
     if (distinctYears.size >= 2) {
       isMovieCollection = true;
     } else if (bareEpisodes === 0 && distinctMovieKeys.size >= 2 && !isSeriesCue(hintTitle)) {
@@ -698,27 +826,31 @@ function classifyTransferVideos(hintTitle, rawVideos) {
     }
   }
   if (isMovieCollection) {
-    const nonBonus2 = scanned.filter((s) => !s.isBonus).map((s) => s.video);
     return {
       mode: "movie_collection",
       cleanedHint,
       hintYear: cleanedHintObj.year,
-      videos: nonBonus2.length > 0 ? nonBonus2 : videos
+      videos: nonBonusVideos.length > 0 ? nonBonusVideos : videos
     };
   }
-  const isTV = strongEpisodes > 0 || delimitedEpisodes >= 2 || dateStampedFiles >= 2 || bareEpisodes >= 2 || bareEpisodes > 0 && isSeriesCue(hintTitle) || videos.length > 1 && isSeriesCue(hintTitle);
+  const isTV = strongEpisodes > 0 || delimitedEpisodes >= 2 || prefixEpisodes >= 2 || dateStampedFiles >= 2 || bareEpisodes >= 2 || bareEpisodes > 0 && isSeriesCue(hintTitle) || videos.length > 1 && isSeriesCue(hintTitle);
   let preferredYear = cleanedHintObj.year || fileYear;
   if (!isTV && fileYear > 0 && distinctYears.size === 1) {
     preferredYear = fileYear;
   }
-  const nonBonus = scanned.filter((s) => !s.isBonus).map((s) => s.video);
-  const effectiveVideos = nonBonus.length > 0 ? nonBonus : videos;
+  const effectiveVideos = nonBonusVideos.length > 0 ? nonBonusVideos : videos;
+  const prefixCleanedTitle = prefixMatch.commonPrefix ? cleanMediaTitle(prefixMatch.commonPrefix).title || prefixMatch.commonPrefix : "";
+  let effectiveHint = cleanedHint;
+  if (isTV && prefixCleanedTitle && (!effectiveHint || RE_GENERIC_SERIES_HINT.test(effectiveHint))) {
+    effectiveHint = prefixCleanedTitle;
+  }
   return {
     mode: isTV ? "tv" : "movie",
-    cleanedHint: cleanedHint || fallbackFileTitle,
+    cleanedHint: effectiveHint || fallbackFileTitle,
     fallbackFileTitle,
     preferredYear,
-    videos: effectiveVideos
+    videos: effectiveVideos,
+    ...episodeOverrides ? { episodeOverrides } : {}
   };
 }
 function pad2(n) {
@@ -796,6 +928,184 @@ function formatCapacitySummary(usedBytes, totalBytes) {
   if (!Number.isFinite(total) || total <= 0) return "";
   const used = Math.max(0, Number(usedBytes || 0));
   return `${formatByteSize(used)} / ${formatByteSize(total)}`;
+}
+var QUOTA_MIN_TRANSFER_FREE_BYTES = 512 * 1024 * 1024;
+function isSpaceErrorText(msg) {
+  return /容量|空间|space|capacity|quota|storage.*full|insufficient|exceed/i.test(String(msg || ""));
+}
+function checkDriveSpaceEnough(providerName, quota, requiredBytes = 0) {
+  if (!quota || !(Number(quota.totalBytes) > 0)) return;
+  const total = Number(quota.totalBytes);
+  const used = Math.max(0, Number(quota.usedBytes) || 0);
+  const free = quota.freeBytes !== void 0 && quota.freeBytes !== null && Number(quota.freeBytes) >= 0 ? Number(quota.freeBytes) : Math.max(0, total - used);
+  const req = Math.max(0, Number(requiredBytes) || 0);
+  if (free < QUOTA_MIN_TRANSFER_FREE_BYTES) {
+    throw new Error(
+      `${providerName}剩余空间不足（已用 ${formatByteSize(used)} / ${formatByteSize(total)}，仅剩 ${formatByteSize(free)}），请先清理网盘空间并清空回收站，或切换其他网盘片源`
+    );
+  }
+  if (req > 0 && req > free) {
+    throw new Error(
+      `${providerName}剩余空间不足：当前片源至少需要 ${formatByteSize(req)}，但仅剩 ${formatByteSize(free)}（已用 ${formatByteSize(used)} / ${formatByteSize(total)}），请先清理网盘空间并清空回收站，或切换其他网盘片源`
+    );
+  }
+}
+function formatSpaceFailureError(providerName, quota, rawMsg = "") {
+  if (quota && Number(quota.totalBytes) > 0) {
+    const total = Number(quota.totalBytes);
+    const used = Math.max(0, Number(quota.usedBytes) || 0);
+    const free = quota.freeBytes !== void 0 && quota.freeBytes !== null && Number(quota.freeBytes) >= 0 ? Number(quota.freeBytes) : Math.max(0, total - used);
+    return `${providerName}剩余空间不足（已用 ${formatByteSize(used)} / ${formatByteSize(total)}，仅剩 ${formatByteSize(free)}），请清理或扩容后再试`;
+  }
+  return rawMsg && !/capacity\s*limit/i.test(rawMsg) ? `${providerName}剩余空间不足（${rawMsg}），请清理或扩容后再试` : `${providerName}剩余空间不足，请清理或扩容后再试`;
+}
+var RE_MISMATCH_GENERIC_STEM = /^(?:\d{1,4}|ep?\d{1,4}|s\d{1,2}e\d{1,4}|第?\d{1,4}[集话期]?|正片|完整版|未删减版?|蓝光|原盘|高码|高清|超清|国语|粤语|中字|movie|video|film|feature|main|disc\s*\d*|part\s*\d*|cd\s*\d*)$/i;
+var RE_MISMATCH_EPISODE = /(?:^|[^a-z0-9])(?:s\d{1,2}e\d{1,4}|ep\d{1,4})(?:$|[^a-z0-9])|第\s*\d+\s*[集话]/i;
+var RE_MISMATCH_COLLECTION_OR_TV = /(?:合集|系列|部曲|全集|打包|\d+\s*[-~至+]\s*\d+|第\s*[一二三四五六七八九十两\d]+\s*[季集话期]|全\s*\d+\s*[集话季期]|Season\s*\d+|(?:^|[^A-Za-z0-9])S\d{1,2}(?:E\d{1,4}|[-~至]S?\d{1,2}|$|[^A-Za-z0-9])|电视剧|剧集|美剧|韩剧|日剧|国产剧|综艺|番剧)/i;
+var MISMATCH_LATIN_STOPWORDS = /* @__PURE__ */ new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "into",
+  "part",
+  "movie",
+  "film",
+  "vol",
+  "episode",
+  "edition",
+  "cut",
+  "uncut",
+  "remastered",
+  "extended",
+  "directors",
+  "director",
+  "bluray",
+  "remux",
+  "uhd",
+  "hdr",
+  "dovi",
+  "web",
+  "webrip",
+  "hdtv",
+  "x264",
+  "x265",
+  "hevc",
+  "dts",
+  "atmos",
+  "truehd",
+  "aac",
+  "mp4",
+  "mkv"
+]);
+function hasCJKChar(s) {
+  return /[\u4e00-\u9fff]/.test(String(s || ""));
+}
+function hasSharedCJKBigram(a, b) {
+  const cjkA = String(a || "").replace(/[^\u4e00-\u9fff]/g, "");
+  const cjkB = String(b || "").replace(/[^\u4e00-\u9fff]/g, "");
+  if (cjkA.length < 2 || cjkB.length < 2) return false;
+  for (let i = 0; i <= cjkA.length - 2; i++) {
+    if (cjkB.includes(cjkA.slice(i, i + 2))) return true;
+  }
+  return false;
+}
+function extractLatinWords(s) {
+  const matches = String(s || "").toLowerCase().match(/[a-z]{2,}/g);
+  if (!matches) return [];
+  const out = [];
+  for (const w of matches) {
+    if (w.length >= 3 && !MISMATCH_LATIN_STOPWORDS.has(w) && !out.includes(w)) {
+      out.push(w);
+    }
+  }
+  return out;
+}
+function extractLatinInitials(s) {
+  const words = String(s || "").toLowerCase().match(/[a-z0-9]+/g);
+  if (!words || words.length < 2) return [];
+  const full = words.map((w) => w[0]).join("");
+  const noStop = words.filter((w) => w !== "the" && w !== "of" && w !== "and" && w !== "a" && w !== "an").map((w) => w[0]).join("");
+  const out = [];
+  if (full.length >= 3) out.push(full);
+  if (noStop.length >= 3 && noStop !== full) out.push(noStop);
+  return out;
+}
+function isVideoFilenameMismatch(fileName, expected) {
+  if (!fileName || !expected) return false;
+  if (String(expected.mediaType || "").toLowerCase() === "tv") return false;
+  const rawShareTitle = String(expected.rawTitle || expected.title || "");
+  if (RE_MISMATCH_COLLECTION_OR_TV.test(rawShareTitle)) return false;
+  const stem = fileStem(fileName);
+  if (!stem || RE_MISMATCH_EPISODE.test(stem)) return false;
+  const { title: fClean, year: fYear } = cleanMediaTitle(stem);
+  if (!fClean || RE_MISMATCH_GENERIC_STEM.test(fClean.trim())) return false;
+  const normFClean = fClean.toLowerCase().replace(/[\s._\-:：·]+/g, "");
+  const normStem = stem.toLowerCase().replace(/[\s._\-:：·]+/g, "");
+  if (normFClean.length < 2 || RE_MISMATCH_GENERIC_STEM.test(normFClean)) return false;
+  const expTitlePool = [];
+  const pushExp = (v) => {
+    const s = String(v || "").trim();
+    if (s && !expTitlePool.includes(s)) expTitlePool.push(s);
+  };
+  pushExp(expected.title);
+  pushExp(expected.originalTitle);
+  pushExp(expected.englishTitle);
+  if (expected.rawTitle) pushExp(cleanMediaTitle(expected.rawTitle).title);
+  if (Array.isArray(expected.aliasQueries)) {
+    for (const a of expected.aliasQueries) pushExp(a);
+  }
+  if (expTitlePool.length === 0) return false;
+  const expYears = [];
+  const pushYear = (y) => {
+    const n = Number(y || 0);
+    if (n >= 1900 && !expYears.includes(n)) expYears.push(n);
+  };
+  pushYear(expected.year);
+  if (expected.rawTitle) pushYear(extractBestYear(expected.rawTitle));
+  const expLatinWords = [];
+  const expInitials = [];
+  let hasExpCJK = false;
+  for (const t of expTitlePool) {
+    const normT = t.toLowerCase().replace(/[\s._\-:：·]+/g, "");
+    if (normT.length >= 2 && (normStem.includes(normT) || normT.includes(normFClean))) {
+      return false;
+    }
+    if (hasCJKChar(t)) {
+      hasExpCJK = true;
+      if (hasSharedCJKBigram(fClean, t)) return false;
+    }
+    for (const w of extractLatinWords(t)) {
+      if (!expLatinWords.includes(w)) expLatinWords.push(w);
+    }
+    for (const ini of extractLatinInitials(t)) {
+      if (!expInitials.includes(ini)) expInitials.push(ini);
+    }
+  }
+  const fileLatinWords = extractLatinWords(fClean);
+  for (const w of fileLatinWords) {
+    if (expLatinWords.includes(w)) return false;
+  }
+  for (const ini of expInitials) {
+    if (normFClean === ini || normFClean.startsWith(ini)) return false;
+  }
+  if (fYear >= 1900 && expYears.length > 0 && expYears.every((ey) => Math.abs(fYear - ey) >= 3)) {
+    return true;
+  }
+  const fileCJK = fClean.replace(/[^\u4e00-\u9fff]/g, "");
+  if (hasExpCJK && fileCJK.length >= 2) {
+    return true;
+  }
+  if (!hasCJKChar(fClean) && expLatinWords.length > 0) {
+    const fileTokens = fClean.toLowerCase().match(/[a-z]+/g) || [];
+    const hasSubstantialLatinWord = fileLatinWords.some((w) => w.length >= 4);
+    const yearMatches = fYear >= 1900 && expYears.some((ey) => Math.abs(fYear - ey) <= 1);
+    if (fileTokens.length >= 2 && hasSubstantialLatinWord && !yearMatches) {
+      return true;
+    }
+  }
+  return false;
 }
 var RE_CAPACITY_PAIR = /\d+(?:\.\d+)?\s*[KMGTPE]?B\s*\/\s*\d+(?:\.\d+)?\s*[KMGTPE]?B/i;
 function toAccountStatus(provider, rawAccount) {
@@ -1374,13 +1684,23 @@ async function fetchGuangyaProfile(accessToken, refreshToken = "", clientId = GU
   }
   const nickname = gyStr(me?.nickname) || gyStr(me?.name) || gyStr(me?.phone_number) || "光鸭用户";
   const userId = gyStr(me?.id) || gyStr(me?.sub);
+  const totalBytes = Math.max(
+    0,
+    gyInt(me?.totalCapacity) || gyInt(me?.total_capacity) || gyInt(me?.space_total) || 0
+  );
+  const usedBytes = Math.max(
+    0,
+    gyInt(me?.useCapacity) || gyInt(me?.used_capacity) || gyInt(me?.space_used) || 0
+  );
+  const capText = totalBytes > 0 ? formatCapacitySummary(usedBytes, totalBytes) : "";
   return {
     accessToken: token,
     refreshToken: rToken,
     clientId: cid,
     userId,
     nickname,
-    detail: "已授权",
+    detail: capText || "已授权",
+    ...totalBytes > 0 ? { usedBytes, totalBytes } : {},
     updatedAt: Date.now()
   };
 }
@@ -1558,7 +1878,13 @@ async function ensureGuangyaDir(account, parentId, dirName) {
 }
 async function listGuangyaFilesRecursive(account, parentId, relDir = "", depth = 0, maxDepth = 6) {
   if (depth > maxDepth) return [];
-  const entries = await listGuangyaDir(account, parentId);
+  let entries = [];
+  try {
+    entries = await listGuangyaDir(account, parentId);
+  } catch (err) {
+    if (depth === 0) throw err;
+    return [];
+  }
   const out = [];
   for (const e of entries) {
     if (e.isDir) {
@@ -1670,11 +1996,26 @@ async function transferGuangyaShare(account, { shareId, password = "", rootDirNa
     }
   } catch {
   }
-  const { data: restoreResp } = await guangyaAuthPost(account, "/userres/v1/restore_share", {
-    accessToken: shareToken,
-    fileIds,
-    parentId: targetDirId
-  });
+  const gyQuota = Number(account?.totalBytes || 0) > 0 ? {
+    totalBytes: Number(account.totalBytes),
+    usedBytes: Math.max(0, Number(account.usedBytes || 0)),
+    freeBytes: Math.max(0, Number(account.totalBytes) - Number(account.usedBytes || 0))
+  } : null;
+  let restoreResp;
+  try {
+    const out = await guangyaAuthPost(account, "/userres/v1/restore_share", {
+      accessToken: shareToken,
+      fileIds,
+      parentId: targetDirId
+    });
+    restoreResp = out.data;
+  } catch (err) {
+    const rawMsg = String(err?.message || err || "");
+    if (isSpaceErrorText(rawMsg)) {
+      throw new Error(formatSpaceFailureError("光鸭云盘", gyQuota, rawMsg));
+    }
+    throw err;
+  }
   if (restoreResp?.error || restoreResp?.msg && restoreResp.msg !== "success") {
     if (existingVideos.length > 0) {
       return {
@@ -1685,7 +2026,11 @@ async function transferGuangyaShare(account, { shareId, password = "", rootDirNa
         existingVideos
       };
     }
-    throw new Error(`光鸭转存失败: ${restoreResp.error || restoreResp.msg}`);
+    const rawMsg = String(restoreResp.error || restoreResp.msg || "");
+    if (isSpaceErrorText(rawMsg)) {
+      throw new Error(formatSpaceFailureError("光鸭云盘", gyQuota, rawMsg));
+    }
+    throw new Error(`光鸭转存失败: ${rawMsg}`);
   }
   host.sleep(600);
   return {
@@ -1695,19 +2040,108 @@ async function transferGuangyaShare(account, { shareId, password = "", rootDirNa
     shareTitle
   };
 }
-async function getGuangyaDownloadUrl(account, fileId) {
-  const { data, updated } = await guangyaAuthPost(account, "/userres/v1/get_res_download_url", {
-    fileId
-  });
-  const dlUrl = gyStr(data?.data?.signedURL);
-  if (!dlUrl) {
-    throw new Error(`光鸭未返回有效下载地址: ${data?.msg || "未知错误"}`);
+async function guangyaBatchCheckSharesAlive(entries, account = null) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const results = entries.map(() => null);
+  const valid = [];
+  for (let i = 0; i < entries.length; i++) {
+    const parsed = parseShareLink(entries[i]?.link || "", entries[i]?.password || "");
+    if (!parsed || parsed.provider !== "guangya" || !parsed.shareId) {
+      results[i] = false;
+      continue;
+    }
+    valid.push({ idx: i, shareId: parsed.shareId, password: parsed.password || "" });
   }
-  return {
-    url: dlUrl,
-    headers: { "User-Agent": GUANGYA_UA },
-    updatedAccount: updated ? account : null
+  if (valid.length === 0) return results;
+  const headers = {
+    ...gyHeaders(gyStr(account?.accessToken), gyStr(account?.clientId) || GUANGYA_CLIENT_ID),
+    "Content-Type": "application/json"
   };
+  for (let start = 0; start < valid.length; start += 8) {
+    const slice = valid.slice(start, start + 8);
+    let slots = [];
+    try {
+      slots = await host.fetch(
+        slice.map((x) => ({
+          url: `${API_BASE}/userres/v1/get_share_access_token`,
+          method: "POST",
+          headers,
+          body: x.password ? { shareId: x.shareId, password: x.password, pwd: x.password } : { shareId: x.shareId },
+          timeoutMs: 2500
+        }))
+      );
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(slots)) continue;
+    for (let j = 0; j < slice.length; j++) {
+      const slot = slots[j];
+      if (!slot || slot.error) continue;
+      if (slot.status === 404) {
+        results[slice[j].idx] = false;
+        continue;
+      }
+      try {
+        const body = typeof slot.json === "function" ? await slot.json() : slot.body ? JSON.parse(slot.body) : null;
+        if (body?.data?.accessToken) {
+          results[slice[j].idx] = true;
+        } else if (body && (body.error || body.msg && body.msg !== "success")) {
+          results[slice[j].idx] = false;
+        }
+      } catch {
+      }
+    }
+  }
+  return results;
+}
+async function getGuangyaDownloadUrl(account, fileId) {
+  let primaryErr = "";
+  let tokenUpdated = false;
+  try {
+    const { data, updated } = await guangyaAuthPost(account, "/userres/v1/get_res_download_url", {
+      fileId
+    });
+    if (updated) tokenUpdated = true;
+    const dlUrl = gyStr(data?.data?.signedURL);
+    if (dlUrl) {
+      return {
+        url: dlUrl,
+        headers: { "User-Agent": GUANGYA_UA },
+        updatedAccount: tokenUpdated ? account : null
+      };
+    }
+    primaryErr = gyStr(data?.msg) || gyStr(data?.error);
+  } catch (err) {
+    primaryErr = String(err?.message || err || "");
+  }
+  try {
+    const { data: detail, updated: dUpd } = await guangyaAuthPost(
+      account,
+      "/userres/v1/file/get_file_detail",
+      { fileId }
+    );
+    if (dUpd) tokenUpdated = true;
+    const info = detail?.data?.fileInfo || detail?.data || {};
+    const gcid = gyStr(info?.gcid);
+    if (gcid) {
+      const { data: vodResp, updated: vUpd } = await guangyaAuthPost(
+        account,
+        "/userres/v1/file/get_vod_download_url",
+        { fileId, gcid }
+      );
+      if (vUpd) tokenUpdated = true;
+      const vodUrl = gyStr(vodResp?.data?.signedURL);
+      if (vodUrl) {
+        return {
+          url: vodUrl,
+          headers: { "User-Agent": GUANGYA_UA },
+          updatedAccount: tokenUpdated ? account : null
+        };
+      }
+    }
+  } catch {
+  }
+  throw new Error(`光鸭未返回有效下载地址: ${primaryErr || "未知错误"}`);
 }
 
 // src/providers/pan115.mjs
@@ -2446,6 +2880,107 @@ function pan115ThrowSnapWarningError(warn) {
   }
   throw new Error("该 115 分享为压缩包（.zip/.rar），不支持直接播放，请选择非压缩包片源");
 }
+async function fetchPan115Quota(cookie) {
+  const cleanCookie = String(cookie || "").trim();
+  if (!cleanCookie) return null;
+  try {
+    const spaceResp = await host.fetch(`${PAN115_WEBAPI_BASE}/files/index_info?count_space_nums=0`, {
+      headers: pan115Headers(cleanCookie),
+      timeoutMs: 4e3
+    });
+    if (!spaceResp?.ok) return null;
+    const spaceData = await spaceResp.json();
+    const si = spaceData?.data?.space_info || {};
+    const total = Number(si?.all_total?.size || 0);
+    const used = Math.max(0, Number(si?.all_use?.size || 0));
+    const freeRaw = Number(si?.all_remain?.size);
+    if (!(total > 0)) return null;
+    return {
+      totalBytes: total,
+      usedBytes: used,
+      freeBytes: Number.isFinite(freeRaw) && freeRaw >= 0 ? freeRaw : Math.max(0, total - used)
+    };
+  } catch {
+    return null;
+  }
+}
+function parsePan115SnapCheckPayload(rawBody) {
+  if (!rawBody) return { alive: null, warning: "" };
+  let body;
+  try {
+    body = typeof rawBody === "string" ? JSON.parse(rawBody) : rawBody;
+  } catch {
+    return { alive: null, warning: "" };
+  }
+  if (p115JsonTruthy(body?.state)) {
+    const si = body?.data?.shareinfo || {};
+    const shareState = Number(si.share_state ?? 0);
+    const forbidReason = String(si.forbid_reason || "").trim();
+    const haveVio = Number(si.have_vio_file ?? 0);
+    const expireTime = Number(si.expire_time ?? 0);
+    const nowSec = Math.floor(Date.now() / 1e3);
+    if (shareState !== 0 && shareState !== 1 || forbidReason !== "" || haveVio !== 0 || expireTime > 0 && expireTime < nowSec) {
+      return { alive: false, warning: "" };
+    }
+    let warning = pan115InspectSnapWarning(body?.data?.list);
+    if (!warning) {
+      const shareTitle = p115JsonStr(si.share_title);
+      if (/(?:\.iso\b|\bBDISO\b|原盘\s*ISO)/i.test(shareTitle)) warning = "ISO原盘镜像（不支持直连播放）";
+      else if (/\.(?:zip|rar|7z)\b/i.test(shareTitle)) warning = "压缩包资源（不支持直连播放）";
+    }
+    return { alive: true, warning };
+  }
+  const errno = Number(body?.errno || 0);
+  const errStr = p115JsonStr(body?.error);
+  if (errno === 4100008 || errno === 4100010 || errno === 4100012 || errno === 4100018 || errno === 4100026 || /失效|取消|过期|不存在|违规|访问码|提取码|关闭/.test(errStr)) {
+    return { alive: false, warning: "" };
+  }
+  return { alive: null, warning: "" };
+}
+async function pan115BatchCheckSharesAlive(entries, cookie = "") {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const results = entries.map(() => ({ alive: null, warning: "" }));
+  const pending = [];
+  for (let i = 0; i < entries.length; i++) {
+    const parsed = parseShareLink(entries[i]?.link || "", entries[i]?.password || "");
+    if (!parsed || parsed.provider !== "115" || !parsed.shareId) {
+      results[i] = { alive: false, warning: "" };
+      continue;
+    }
+    const url = `${PAN115_WEBAPI_BASE}/share/snap?share_code=${encodeURIComponent(parsed.shareId)}&receive_code=${encodeURIComponent(parsed.password || "")}&cid=0&limit=20&offset=0`;
+    pending.push({ idx: i, url });
+  }
+  const headers = pan115Headers(cookie);
+  for (let start = 0; start < pending.length; start += 8) {
+    const slice = pending.slice(start, start + 8);
+    let slots = [];
+    try {
+      slots = await host.fetch(
+        slice.map((x) => ({
+          url: x.url,
+          method: "GET",
+          headers,
+          timeoutMs: 2500
+        }))
+      );
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(slots)) continue;
+    for (let j = 0; j < slice.length; j++) {
+      const slot = slots[j];
+      if (!slot || slot.error) continue;
+      try {
+        const raw = typeof slot.text === "function" ? await slot.text() : slot.body || "";
+        if (raw) {
+          results[slice[j].idx] = parsePan115SnapCheckPayload(raw);
+        }
+      } catch {
+      }
+    }
+  }
+  return results;
+}
 async function transferPan115Share(account, { shareId, password = "", rootDirName = "", title = "" }) {
   const cookie = account?.cookie;
   if (!cookie) throw new Error("115 未登录");
@@ -2455,6 +2990,11 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
     throw new Error("该分享已失效，文件已被分享者删除");
   }
   pan115ThrowSnapWarningError(pan115InspectSnapWarning(snapList));
+  let estimatedBytes = 0;
+  for (const it of snapList) {
+    const sz = Number(it?.s || it?.size || 0);
+    if (sz > 0) estimatedBytes += sz;
+  }
   if (snapList.length === 1) {
     const only = snapList[0];
     const fc = p115JsonStr(only?.fc);
@@ -2466,6 +3006,10 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
     if (isOnlyDir && subCid && subCid !== "0") {
       try {
         const subSnap = await pan115SnapShareDir(cookie, shareId, password || "", subCid);
+        for (const sit of subSnap.items || []) {
+          const sz = Number(sit?.s || sit?.size || 0);
+          if (sz > 0) estimatedBytes += sz;
+        }
         pan115ThrowSnapWarningError(pan115InspectSnapWarning(subSnap.items));
       } catch (err) {
         if (String(err?.message || "").includes("ISO") || String(err?.message || "").includes("压缩包")) {
@@ -2474,6 +3018,8 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
       }
     }
   }
+  const preQuota = await fetchPan115Quota(cookie);
+  checkDriveSpaceEnough("115 网盘", preQuota, estimatedBytes);
   const fileIds = [];
   for (const it of snapList) {
     const id = p115JsonStr(it?.fid) || p115JsonStr(it?.cid);
@@ -2571,8 +3117,12 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
           recvErr = null;
           break;
         }
-        if (errText.includes("空间不足") || errText.includes("容量")) {
-          throw Object.assign(new Error(`115 网盘剩余空间不足: ${errText}`), { fatal: true });
+        if (isSpaceErrorText(errText) || errno === 20019 || errno === 20013) {
+          const freshQuota = await fetchPan115Quota(cookie);
+          throw Object.assign(
+            new Error(formatSpaceFailureError("115 网盘", freshQuota, errText)),
+            { fatal: true }
+          );
         }
         recvErr = new Error(`115 转存失败: ${errText || `errno=${errno}`}`);
         if (errText.includes("频繁") || errno === 99) {
@@ -2595,14 +3145,20 @@ async function transferPan115Share(account, { shareId, password = "", rootDirNam
     shareTitle
   };
 }
-async function listPan115FilesRecursive(account, startCid = "0", maxDepth = 6) {
+async function listPan115FilesRecursive(account, startCid = "0", maxDepth = 6, maxFiles = 2e3) {
   const cookie = account?.cookie;
   if (!cookie) throw new Error("115 未登录");
   const files = [];
   const queue = [{ cid: String(startCid || "0"), relDir: "", depth: 0 }];
-  while (queue.length > 0 && files.length < 500) {
+  while (queue.length > 0 && files.length < maxFiles) {
     const current = queue.shift();
-    const entries = await pan115ListDir(cookie, current.cid);
+    let entries = [];
+    try {
+      entries = await pan115ListDir(cookie, current.cid);
+    } catch (err) {
+      if (current.depth === 0) throw err;
+      continue;
+    }
     for (const e of entries) {
       if (e.dir && e.cid) {
         if (current.depth < maxDepth) {
@@ -2620,7 +3176,7 @@ async function listPan115FilesRecursive(account, startCid = "0", maxDepth = 6) {
           size: e.size,
           relDir: current.relDir
         });
-        if (files.length >= 500) break;
+        if (files.length >= maxFiles) break;
       }
     }
   }
@@ -2718,14 +3274,17 @@ function setQuarkCookieUpdater(fn) {
 }
 async function quarkFetch(url, options = {}, cookie = "") {
   const resp = await host.fetch(url, options);
-  if (cookie && quarkCookieUpdater) {
+  if (cookie) {
     const setCookies = resp?.setCookies || resp?.headers?.setCookies?.() || [];
     if (Array.isArray(setCookies) && setCookies.length > 0) {
       const merged = mergeCookieString(cookie, setCookies);
       if (merged && merged !== cookie) {
-        try {
-          quarkCookieUpdater(merged);
-        } catch {
+        resp._mergedCookie = merged;
+        if (quarkCookieUpdater) {
+          try {
+            quarkCookieUpdater(merged);
+          } catch {
+          }
         }
       }
     }
@@ -2927,30 +3486,376 @@ async function listQuarkFolders(account, parentFid = "0", preferredName = "") {
   );
   return folders;
 }
-function normalizeQuarkWriteError(rawMessage, fallbackText, code = 0) {
+function normalizeQuarkWriteError(rawMessage, fallbackText, code = 0, quota = null) {
   const msg = String(rawMessage || "").trim();
-  if (Number(code) === 41020 || /capacity\s*limit|space\s*limit|quota|容量不足|空间不足|容量已满|空间已满|超出容量/i.test(msg)) {
-    return "夸克网盘剩余空间不足，请清理或扩容后再试";
+  if (Number(code) === 41020 || isSpaceErrorText(msg)) {
+    return formatSpaceFailureError("夸克网盘", quota, msg);
   }
   return msg || fallbackText;
+}
+var RE_LOW_PRIORITY_SUBDIR = /(?:字幕|sub|subtitle|海报|poster|花絮|extra|bonus|壁纸|预告|trailer|特典)/i;
+function quarkShareDetailUrl(pwdId, stoken, pdirFid = "0", page = 1) {
+  return `${DRIVE_BASE}/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=${encodeURIComponent(pwdId)}&stoken=${encodeURIComponent(stoken)}&pdir_fid=${encodeURIComponent(pdirFid || "0")}&_page=${page}&_size=100&_fetch_share=1`;
+}
+function quarkClassifyTokenFailure(out) {
+  const code = Number(out?.code || 0);
+  if (code === 41004 || code === 41008 || code === 41010 || code === 41011 || code === 41038) {
+    return false;
+  }
+  const msg = String(out?.message || "");
+  for (const kw of ["失效", "不存在", "删除", "取消", "违规", "过期", "提取码", "没有被分享"]) {
+    if (msg.includes(kw)) return false;
+  }
+  return null;
+}
+async function fetchQuarkQuota(cookie) {
+  const cleanCookie = String(cookie || "").trim();
+  if (!cleanCookie) return null;
+  try {
+    const resp = await quarkFetch(
+      `${DRIVE_BASE}/member?pr=ucpro&fr=pc&fetch_subscribe=true`,
+      { headers: quarkHeaders(cleanCookie), timeoutMs: 4e3 },
+      cleanCookie
+    );
+    if (!resp?.ok) return null;
+    const data = await resp.json();
+    if (data?.code !== 0) return null;
+    const total = Number(data?.data?.total_capacity || 0);
+    const used = Math.max(0, Number(data?.data?.use_capacity || 0));
+    if (!(total > 0)) return null;
+    return {
+      totalBytes: total,
+      usedBytes: used,
+      freeBytes: Math.max(0, total - used)
+    };
+  } catch {
+    return null;
+  }
+}
+async function deleteQuarkFiles(cookie, fids) {
+  const list = (Array.isArray(fids) ? fids : []).map((x) => String(x || "").trim()).filter((x) => x && x !== "0");
+  if (!cookie || list.length === 0) return false;
+  try {
+    await quarkFetch(
+      `${DRIVE_BASE}/file/delete?pr=ucpro&fr=pc`,
+      {
+        method: "POST",
+        headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+        body: { action_type: 2, filelist: list, exclude_fids: [] },
+        timeoutMs: 4e3
+      },
+      cookie
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function readBatchSlotJson(slot) {
+  if (!slot || slot.error || !slot.ok) return null;
+  try {
+    if (typeof slot.json === "function") return await slot.json();
+    if (typeof slot.text === "function") {
+      const txt = await slot.text();
+      return txt ? JSON.parse(txt) : null;
+    }
+    if (slot.body) return JSON.parse(slot.body);
+  } catch {
+    return null;
+  }
+  return null;
+}
+async function quarkProbeShareVideos(pwdId, stoken, cookie, initialRootItems = null, maxDirChecks = 24, timeoutMs = 3e3, expected = null) {
+  const limit = Math.max(1, maxDirChecks || 12);
+  let foundISO = false;
+  let foundArchive = false;
+  let mismatchedFile = "";
+  let estimatedBytes = 0;
+  let checksDone = 0;
+  let networkErr = false;
+  const queue = [];
+  const inspectList = (list) => {
+    let foundPlayable = false;
+    const normalDirs = [];
+    const lowPrioDirs = [];
+    for (const e of list || []) {
+      if (!e) continue;
+      if (e.dir) {
+        if (e.fid) {
+          if (RE_LOW_PRIORITY_SUBDIR.test(String(e.file_name || ""))) lowPrioDirs.push(String(e.fid));
+          else normalDirs.push(String(e.fid));
+        }
+        continue;
+      }
+      const sz = Number(e.size || 0);
+      if (sz > 0) estimatedBytes += sz;
+      const name = String(e.file_name || "");
+      if (isVideoFilename(name)) {
+        if (expected && isVideoFilenameMismatch(name, expected)) {
+          if (!mismatchedFile) mismatchedFile = name;
+          continue;
+        }
+        foundPlayable = true;
+      } else {
+        const ext = fileExt(name);
+        if (ext === ".iso") foundISO = true;
+        else if (ext === ".zip" || ext === ".rar" || ext === ".7z") foundArchive = true;
+      }
+    }
+    for (const fid of normalDirs) queue.push(fid);
+    for (const fid of lowPrioDirs) queue.push(fid);
+    return foundPlayable;
+  };
+  if (Array.isArray(initialRootItems)) {
+    if (inspectList(initialRootItems)) {
+      return { status: "playable", foundISO, foundArchive, mismatchedFile: "", estimatedBytes };
+    }
+  } else {
+    queue.push("0");
+  }
+  const headers = quarkHeaders(cookie);
+  while (queue.length > 0 && checksDone < limit) {
+    if (queue.length > 1) {
+      const batchSize = Math.min(8, queue.length, limit - checksDone);
+      const dirFids = queue.splice(0, batchSize);
+      checksDone += dirFids.length;
+      let slots = null;
+      try {
+        slots = await host.fetch(
+          dirFids.map((fid) => ({
+            url: quarkShareDetailUrl(pwdId, stoken, fid),
+            method: "GET",
+            headers,
+            timeoutMs
+          }))
+        );
+      } catch {
+        networkErr = true;
+        break;
+      }
+      if (!Array.isArray(slots) || slots.length !== dirFids.length) {
+        networkErr = true;
+        break;
+      }
+      for (const slot of slots) {
+        const detResp = await readBatchSlotJson(slot);
+        if (!detResp || detResp.code !== 0) {
+          networkErr = true;
+          continue;
+        }
+        const list = detResp?.data?.list || [];
+        if (inspectList(list)) {
+          return { status: "playable", foundISO, foundArchive, mismatchedFile: "", estimatedBytes };
+        }
+      }
+      continue;
+    }
+    const dirFid = queue.shift();
+    checksDone += 1;
+    try {
+      const resp = await quarkFetch(
+        quarkShareDetailUrl(pwdId, stoken, dirFid),
+        { headers, timeoutMs },
+        cookie
+      );
+      const detResp = await resp.json();
+      if (!resp.ok || !detResp || detResp.code !== 0) {
+        networkErr = true;
+        break;
+      }
+      const list = detResp?.data?.list || [];
+      if (inspectList(list)) {
+        return { status: "playable", foundISO, foundArchive, mismatchedFile: "", estimatedBytes };
+      }
+    } catch {
+      networkErr = true;
+      break;
+    }
+  }
+  if (!networkErr && queue.length === 0) {
+    if (mismatchedFile) {
+      return { status: "mismatch", foundISO, foundArchive, mismatchedFile, estimatedBytes };
+    }
+    return { status: "empty", foundISO, foundArchive, mismatchedFile: "", estimatedBytes };
+  }
+  return { status: "unknown", foundISO, foundArchive, mismatchedFile, estimatedBytes };
+}
+async function quarkBatchCheckSharesAlive(entries, cookie = "", onShareMeta = null) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const results = entries.map(() => null);
+  const tokenHeaders = { ...quarkHeaders(cookie), "Content-Type": "application/json" };
+  const detailHeaders = quarkHeaders(cookie);
+  const parsedEntries = [];
+  for (let i = 0; i < entries.length; i++) {
+    const parsed = parseShareLink(entries[i]?.link || "", entries[i]?.password || "");
+    if (!parsed || parsed.provider !== "quark" || !parsed.shareId) {
+      results[i] = false;
+      continue;
+    }
+    parsedEntries.push({
+      idx: i,
+      pwdId: parsed.shareId,
+      pwd: parsed.password || "",
+      expected: entries[i]?.expected || null
+    });
+  }
+  if (parsedEntries.length === 0) return results;
+  const active = [];
+  for (let start = 0; start < parsedEntries.length; start += 8) {
+    const slice = parsedEntries.slice(start, start + 8);
+    let slots = [];
+    try {
+      slots = await host.fetch(
+        slice.map((item) => ({
+          url: `${DRIVE_BASE}/share/sharepage/token?pr=ucpro&fr=pc`,
+          method: "POST",
+          headers: tokenHeaders,
+          body: { pwd_id: item.pwdId, passcode: item.pwd },
+          timeoutMs: 2e3
+        }))
+      );
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(slots)) continue;
+    for (let j = 0; j < slice.length; j++) {
+      const item = slice[j];
+      const out = await readBatchSlotJson(slots[j]);
+      if (!out) continue;
+      if (out.code === 0 && out?.data?.stoken) {
+        const shareTitleStr = String(out?.data?.title || "");
+        if (typeof onShareMeta === "function" && shareTitleStr) {
+          try {
+            onShareMeta(item.idx, shareTitleStr, "");
+          } catch {
+          }
+        }
+        active.push({
+          idx: item.idx,
+          pwdId: item.pwdId,
+          stoken: out.data.stoken,
+          shareTitle: shareTitleStr,
+          expected: item.expected,
+          queue: ["0"],
+          checksDone: 0,
+          netErr: false,
+          sawMismatch: false,
+          done: false
+        });
+      } else {
+        results[item.idx] = quarkClassifyTokenFailure(out);
+      }
+    }
+  }
+  const maxDirChecksPerShare = 14;
+  const maxWaves = 6;
+  for (let wave = 0; wave < maxWaves; wave++) {
+    const jobs = [];
+    let progressed = true;
+    while (jobs.length < 8 && progressed) {
+      progressed = false;
+      for (const sh of active) {
+        if (jobs.length >= 8) break;
+        if (sh.done || sh.queue.length === 0 || sh.checksDone >= maxDirChecksPerShare) continue;
+        const fid = sh.queue.shift();
+        sh.checksDone += 1;
+        jobs.push({ sh, fid });
+        progressed = true;
+      }
+    }
+    if (jobs.length === 0) break;
+    let slots = [];
+    try {
+      slots = await host.fetch(
+        jobs.map((job) => ({
+          url: quarkShareDetailUrl(job.sh.pwdId, job.sh.stoken, job.fid),
+          method: "GET",
+          headers: detailHeaders,
+          timeoutMs: 2e3
+        }))
+      );
+    } catch {
+      break;
+    }
+    if (!Array.isArray(slots)) break;
+    for (let j = 0; j < jobs.length; j++) {
+      const sh = jobs[j].sh;
+      if (sh.done) continue;
+      const detResp = await readBatchSlotJson(slots[j]);
+      if (!detResp || detResp.code !== 0) {
+        sh.netErr = true;
+        continue;
+      }
+      const list = detResp?.data?.list || [];
+      let foundPlayable = false;
+      let foundVideoName = "";
+      const normalDirs = [];
+      const lowPrioDirs = [];
+      for (const e of list) {
+        if (!e) continue;
+        if (e.dir) {
+          if (e.fid) {
+            if (RE_LOW_PRIORITY_SUBDIR.test(String(e.file_name || ""))) lowPrioDirs.push(String(e.fid));
+            else normalDirs.push(String(e.fid));
+          }
+        } else {
+          const fname = String(e.file_name || "");
+          if (isVideoFilename(fname)) {
+            if (sh.expected && isVideoFilenameMismatch(fname, sh.expected)) {
+              sh.sawMismatch = true;
+              continue;
+            }
+            foundPlayable = true;
+            foundVideoName = fname;
+            break;
+          }
+        }
+      }
+      if (foundPlayable) {
+        results[sh.idx] = true;
+        sh.done = true;
+        sh.queue = [];
+        if (typeof onShareMeta === "function" && foundVideoName) {
+          try {
+            onShareMeta(sh.idx, sh.shareTitle || "", foundVideoName);
+          } catch {
+          }
+        }
+      } else {
+        for (let k = normalDirs.length - 1; k >= 0; k--) sh.queue.unshift(normalDirs[k]);
+        for (const fid of lowPrioDirs) sh.queue.push(fid);
+      }
+    }
+    for (const sh of active) {
+      if (!sh.done && !sh.netErr && sh.queue.length === 0) {
+        results[sh.idx] = sh.sawMismatch ? "mismatch" : false;
+        sh.done = true;
+      }
+    }
+  }
+  return results;
 }
 async function ensureFolder(cookie, parentFid, dirName) {
   const cleanName = sanitizePathSegment(dirName, 80) || "懒猫影视转存";
   const listUrl = `${DRIVE_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(parentFid)}&_page=1&_size=200&_sort=file_name:asc`;
-  const listResp = await host.fetch(listUrl, { headers: quarkHeaders(cookie) });
+  const listResp = await quarkFetch(listUrl, { headers: quarkHeaders(cookie) }, cookie);
   const listData = await listResp.json();
   const existing = (listData?.data?.list || []).find((f) => f.dir && f.file_name === cleanName);
   if (existing?.fid) return existing.fid;
-  const createResp = await host.fetch(`${DRIVE_BASE}/file?pr=ucpro&fr=pc`, {
-    method: "POST",
-    headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
-    body: { pdir_fid: parentFid, file_name: cleanName, dir_path: "", dir_init_lock: false }
-  });
+  const createResp = await quarkFetch(
+    `${DRIVE_BASE}/file?pr=ucpro&fr=pc`,
+    {
+      method: "POST",
+      headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+      body: { pdir_fid: parentFid, file_name: cleanName, dir_path: "", dir_init_lock: false }
+    },
+    cookie
+  );
   const createData = await createResp.json();
   if (createResp.ok && createData?.data?.fid) {
     return createData.data.fid;
   }
-  const retryResp = await host.fetch(listUrl, { headers: quarkHeaders(cookie) });
+  const retryResp = await quarkFetch(listUrl, { headers: quarkHeaders(cookie) }, cookie);
   const retryData = await retryResp.json();
   const retryExisting = (retryData?.data?.list || []).find((f) => f.dir && f.file_name === cleanName);
   if (retryExisting?.fid) return retryExisting.fid;
@@ -2998,16 +3903,25 @@ async function listQuarkVideosRecursive(account, targetDirFid, maxDepth = 6) {
   return videos;
 }
 async function transferQuarkShare(account, { shareId, password, rootDirName, title = "" }) {
-  const cookie = account.cookie;
+  let cookie = account.cookie;
+  const trackCookie = (resp) => {
+    if (resp?._mergedCookie) {
+      cookie = resp._mergedCookie;
+      account.cookie = cookie;
+    }
+    return resp;
+  };
   const desiredRootName = sanitizePathSegment(rootDirName || "懒猫影视转存", 80) || "懒猫影视转存";
-  const stResp = await quarkFetch(
-    `${DRIVE_BASE}/share/sharepage/token?pr=ucpro&fr=pc`,
-    {
-      method: "POST",
-      headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
-      body: { pwd_id: shareId, passcode: password || "" }
-    },
-    cookie
+  const stResp = trackCookie(
+    await quarkFetch(
+      `${DRIVE_BASE}/share/sharepage/token?pr=ucpro&fr=pc`,
+      {
+        method: "POST",
+        headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+        body: { pwd_id: shareId, passcode: password || "" }
+      },
+      cookie
+    )
   );
   const stData = await stResp.json();
   const stoken = stData?.data?.stoken;
@@ -3020,9 +3934,12 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
   const shareTitle = stData?.data?.title || title || shareId;
   const shareItems = [];
   for (let page = 1; page <= 10; page++) {
-    const detailResp = await host.fetch(
-      `${DRIVE_BASE}/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=${encodeURIComponent(shareId)}&stoken=${encodeURIComponent(stoken)}&pdir_fid=0&_page=${page}&_size=100&_fetch_share=1`,
-      { headers: quarkHeaders(cookie) }
+    const detailResp = trackCookie(
+      await quarkFetch(
+        quarkShareDetailUrl(shareId, stoken, "0", page),
+        { headers: quarkHeaders(cookie) },
+        cookie
+      )
     );
     const detailData = await detailResp.json();
     const list = detailData?.data?.list || [];
@@ -3032,32 +3949,49 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
   if (shareItems.length === 0) {
     throw new Error("该分享已失效，文件已被分享者删除");
   }
-  let hasDirOrPlayable = false;
-  let hasOnlyISO = false;
-  let hasOnlyArchive = false;
-  for (const item of shareItems) {
-    if (item.dir || isVideoFilename(item.file_name)) {
-      hasDirOrPlayable = true;
-      break;
-    }
-    const ext = fileExt(item.file_name);
-    if (ext === ".iso") hasOnlyISO = true;
-    else if (ext === ".zip" || ext === ".rar" || ext === ".7z") hasOnlyArchive = true;
+  const explicitTitle = String(title || "").trim();
+  const hasExplicitTitle = Boolean(
+    explicitTitle && !/(?:分享链接|网盘资源|网盘分享)$/i.test(explicitTitle)
+  );
+  const expectedCleaned = hasExplicitTitle ? cleanMediaTitle(explicitTitle) : { title: "", year: 0 };
+  const transferExpected = expectedCleaned.title ? { title: expectedCleaned.title, rawTitle: explicitTitle, year: expectedCleaned.year } : null;
+  const preProbe = await quarkProbeShareVideos(
+    shareId,
+    stoken,
+    cookie,
+    shareItems,
+    24,
+    3500,
+    transferExpected
+  );
+  if (preProbe.status === "mismatch") {
+    throw new Error(
+      `该夸克分享内的视频文件（${preProbe.mismatchedFile}）与目标影片不匹配，已自动拦截，请选择其他片源`
+    );
   }
-  if (!hasDirOrPlayable) {
-    if (hasOnlyISO) {
+  if (preProbe.status === "empty") {
+    if (preProbe.foundISO) {
       throw new Error("该夸克分享为蓝光原盘 ISO 镜像，不支持网盘直连流播，请选择 MP4 / MKV / REMUX 片源");
     }
-    if (hasOnlyArchive) {
+    if (preProbe.foundArchive) {
       throw new Error("该夸克分享为压缩包（.zip/.rar），不支持直接播放，请选择非压缩包片源");
     }
+    throw new Error("该夸克分享内没有可转存的视频文件（可能已被清理为空目录）");
   }
+  let rootFileBytes = 0;
+  for (const item of shareItems) {
+    if (!item?.dir && Number(item?.size || 0) > 0) rootFileBytes += Number(item.size);
+  }
+  const estimatedShareBytes = Math.max(rootFileBytes, Number(preProbe?.estimatedBytes || 0));
+  const preQuota = await fetchQuarkQuota(cookie);
+  checkDriveSpaceEnough("夸克网盘", preQuota, estimatedShareBytes);
   let rootFid = account.transferRootName === desiredRootName ? account.transferRootFid || "" : "";
   if (rootFid) {
     try {
-      const chkResp = await host.fetch(
+      const chkResp = await quarkFetch(
         `${DRIVE_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(rootFid)}&_page=1&_size=1`,
-        { headers: quarkHeaders(cookie) }
+        { headers: quarkHeaders(cookie) },
+        cookie
       );
       const chkData = await chkResp.json();
       if (!chkResp.ok || chkData?.code !== 0) rootFid = "";
@@ -3077,8 +4011,10 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
   const hasShareSubdirs = shareItems.some((i) => Boolean(i?.dir));
   const expectedRootVideos = shareItems.filter((i) => !i?.dir && isVideoFilename(i?.file_name)).length;
   let existingVideos = [];
+  let targetDirWasEmpty = true;
   try {
     const existingFiles = await listQuarkFilesRecursive(account, targetDirFid);
+    if (existingFiles.length > 0) targetDirWasEmpty = false;
     existingVideos = filterVideoFiles(existingFiles);
     if (existingVideos.length > 0) {
       let reusable = existingFiles.length >= fidList.length || !hasShareSubdirs && existingVideos.length >= Math.max(1, expectedRootVideos);
@@ -3093,53 +4029,101 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
           rootDirName: desiredRootName,
           targetDirFid,
           shareTitle,
-          existingVideos
+          existingVideos,
+          targetDirWasEmpty: false
         };
       }
     }
   } catch {
   }
-  const saveResp = await host.fetch(`${DRIVE_BASE}/share/sharepage/save?pr=ucpro&fr=pc`, {
-    method: "POST",
-    headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
-    body: {
-      fid_list: fidList,
-      fid_token_list: fidTokenList,
-      to_pdir_fid: targetDirFid,
-      pwd_id: shareId,
-      stoken,
-      pdir_fid: "0",
-      scene: "link"
+  const cleanupEmptyTargetDir = async () => {
+    if (!targetDirWasEmpty || !targetDirFid || targetDirFid === rootFid || targetDirFid === "0") return;
+    await deleteQuarkFiles(cookie, [targetDirFid]);
+  };
+  const diagnoseQuarkTransferError = async (rawMsg, fallbackText, code = 0) => {
+    const msg = String(rawMsg || "").trim();
+    const isSpace = Number(code) === 41020 || isSpaceErrorText(msg);
+    if (!msg || msg === "未知错误" || isSpace) {
+      const freshQuota = await fetchQuarkQuota(cookie);
+      if (freshQuota && freshQuota.totalBytes > 0) {
+        if (isSpace || freshQuota.freeBytes < 300 * 1024 * 1024 * 1024) {
+          return formatSpaceFailureError("夸克网盘", freshQuota, msg);
+        }
+      }
+      if (isSpace) {
+        return formatSpaceFailureError("夸克网盘", null, msg);
+      }
     }
-  });
+    return normalizeQuarkWriteError(msg, fallbackText, code);
+  };
+  const saveResp = await quarkFetch(
+    `${DRIVE_BASE}/share/sharepage/save?pr=ucpro&fr=pc`,
+    {
+      method: "POST",
+      headers: { ...quarkHeaders(cookie), "Content-Type": "application/json" },
+      body: {
+        fid_list: fidList,
+        fid_token_list: fidTokenList,
+        to_pdir_fid: targetDirFid,
+        pwd_id: shareId,
+        stoken,
+        pdir_fid: "0",
+        scene: "link"
+      }
+    },
+    cookie
+  );
   const saveData = await saveResp.json();
   if (!saveResp.ok || saveData?.code !== 0) {
     if (existingVideos.length > 0) {
-      return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos };
+      return {
+        rootFid,
+        rootDirName: desiredRootName,
+        targetDirFid,
+        shareTitle,
+        existingVideos,
+        targetDirWasEmpty: false
+      };
     }
-    throw new Error(normalizeQuarkWriteError(saveData?.message, "夸克转存提交失败", saveData?.code));
+    await cleanupEmptyTargetDir();
+    throw new Error(await diagnoseQuarkTransferError(saveData?.message, "夸克转存提交失败", saveData?.code));
   }
   const taskId = saveData?.data?.task_id;
   if (taskId) {
-    for (let i = 0; i < 30; i++) {
-      const tResp = await host.fetch(
-        `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
-        { headers: quarkHeaders(cookie) }
-      );
-      const tData = await tResp.json();
-      if (tData?.data?.status === 2) break;
-      if (tData?.data?.status === 3) {
-        if (existingVideos.length > 0) {
-          return { rootFid, rootDirName: desiredRootName, targetDirFid, shareTitle, existingVideos };
-        }
-        throw new Error(
-          normalizeQuarkWriteError(
-            tData?.data?.message || tData?.message,
-            "夸克转存任务失败",
-            tData?.code
-          )
+    for (let i = 0; i < 45; i++) {
+      let fatalTaskErr = null;
+      let taskDone = false;
+      try {
+        const tResp = await quarkFetch(
+          `${DRIVE_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+          { headers: quarkHeaders(cookie), timeoutMs: 4e3 },
+          cookie
         );
+        const tData = await tResp.json();
+        const td = tData?.data || null;
+        if (td?.status === 2) {
+          taskDone = true;
+        } else if (td?.status === 3) {
+          if (existingVideos.length > 0) {
+            return {
+              rootFid,
+              rootDirName: desiredRootName,
+              targetDirFid,
+              shareTitle,
+              existingVideos,
+              targetDirWasEmpty: false
+            };
+          }
+          const rawErr = td?.message || td?.error_msg || td?.save_as?.message || tData?.message || (td?.code ? `code=${td.code}` : "");
+          await cleanupEmptyTargetDir();
+          fatalTaskErr = new Error(
+            await diagnoseQuarkTransferError(rawErr, "夸克转存任务失败", td?.code || tData?.code)
+          );
+        }
+      } catch {
       }
+      if (fatalTaskErr) throw fatalTaskErr;
+      if (taskDone) break;
       host.sleep(600);
     }
   }
@@ -3147,7 +4131,8 @@ async function transferQuarkShare(account, { shareId, password, rootDirName, tit
     rootFid,
     rootDirName: desiredRootName,
     targetDirFid,
-    shareTitle
+    shareTitle,
+    targetDirWasEmpty
   };
 }
 async function requestQuarkDownload(cookie, fid) {
@@ -3202,6 +4187,9 @@ async function getQuarkDownloadUrl(account, fid) {
 var KV_TG_UNREACHABLE = "search:tg_unreachable_until";
 var TG_UNREACHABLE_COOLDOWN_MS = 5 * 60 * 1e3;
 var TG_UNREACHABLE_COOLDOWN_SEC = 300;
+var VERIFY_CACHE_PREFIX = "cloud:verify:v1:";
+var VERIFY_ALIVE_TTL_SEC = 1800;
+var VERIFY_DEAD_TTL_SEC = 7200;
 var RELEASE_TAGS = [
   ["4K", /\b4k\b|2160p|超高清/i],
   ["1080P", /\b1080p\b/i],
@@ -3229,13 +4217,64 @@ var TG_SPEC_LINE_RE = new RegExp(
   "^(?:" + [SIZE_VALUE_RE.source, ...RELEASE_TAGS.map(([, p]) => p.source)].join("|") + "|[\\s./|,+&、，：:【】()（）-])+$",
   "i"
 );
-var NON_VIDEO_ONLY_EXT_RE = /^(mp3|flac|wav|ape|aac|ogg|m4a|pdf|epub|mobi|txt|docx?|xlsx?|pptx?|py|js|apk|exe|dmg|jpe?g|png|gif|webp)$/i;
+var NON_VIDEO_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".mp3",
+  ".flac",
+  ".wav",
+  ".ape",
+  ".aac",
+  ".ogg",
+  ".m4a",
+  ".wma",
+  ".pdf",
+  ".epub",
+  ".mobi",
+  ".azw3",
+  ".txt",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".py",
+  ".js",
+  ".apk",
+  ".exe",
+  ".dmg",
+  ".msi",
+  ".ipa",
+  ".deb",
+  ".rpm",
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".svg",
+  ".psd"
+]);
+var SIDECAR_EXTENSIONS = /* @__PURE__ */ new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".nfo", ".srt", ".ass", ".ssa", ".sub", ".vtt", ".txt"]);
+var RE_TRAILING_SIZE_HINT = /\s*(?:[（(]\s*\d+(?:\.\d+)?\s*[KMGT]?B\s*[）)]|\d+(?:\.\d+)?\s*[KMGT]?B)\s*$/i;
 var MAX_SEARCH_TITLE_CHARS = 64;
 var SEARCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 var RE_SHORT_DRAMA_SPAM = /(?:(?:AI|Ai|微|竖屏|抖音|快手|爆款|爽文|逆袭)?短剧|(?:^|[^\d])7\d{16,19}(?:$|[^\d])|\b\d{15,20}\b)/i;
 var RE_NON_VIDEO_TITLE_NOISE = /(?:小说|电子书|全本|精校版|Kindle|\b(?:EPUB|MOBI|AZW3|PDF|TXT)\b|\bBoxed\s*Set\b|\b\d+\s*-?\s*Book\b|共\s*\d+\s*册|套书|有声书|有声小说|广播剧|听书|喜马拉雅|原声带|原声大碟|无损音乐|\b(?:OST|FLAC|MP3)\b|漫画|画集|设定集|壁纸|头像|表情包|整合包|模组|\bMOD\b|材质包|光影|基岩版|手机版|国际版|Java版|网易版|启动器|存档|地图包|修改器|风灵月影|破解版|学习版|免安装|安装包|单机游戏|PC游戏|Switch|网课|教程|课件|PPT模板|物理学)/i;
 var RE_STRONG_VIDEO_CUE = /(?:4K|2160P|1080P|720P|REMUX|BLU-?RAY|WEB-DL|MKV|MP4|杜比视界|HDR|全\s*\d+\s*集|第\s*[一二三四五六七八九十\d]+\s*[季集话]|S\d{1,2}|电影|剧集|电视剧|大电影|蓝光|原盘)/i;
 var RE_MOCKBUSTER_SPAM = /(?:盗版|山寨|枪版|抢先版|最火.*资源|资源合集包)/i;
+var RE_SEARCH_BONUS_NOISE = /(?:幕后特辑|幕后纪录片|幕后花絮|花絮|预告片?|宣传片|彩蛋|采访|特辑|制作特辑|Making\s+of|Behind\s+the\s+Scenes)/i;
+var RE_PURE_YEAR = /^(?:19|20)\d{2}$/;
+var RE_ISO_DATE = /\b(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}\b/g;
+var RE_TRAILING_PART_CN = /第?([二三四五六七八九十])[部季期]$/;
+var RE_TRAILING_ROMAN = /(ii|iii|iv)$/i;
+var RE_SEQUEL_RANGE = /(?:^|[^\d])([1-9])\s*[-~至+＋]\s*([1-9]|10)(?:$|[^\d])/g;
+var RE_PINYIN_LEAD_CJK = /^[A-Za-z]\s+[\u4e00-\u9fff]/;
+var RE_EMBED_SEQUEL_DIGIT = /^([\u4e00-\u9fff]{2,12})([^\d]{1,10})(\d)$/;
+var RE_SEARCH_TV_CUE = /(?:第\s*[一二三四五六七八九十两\d]+\s*[季集话期]|全\s*\d+\s*[集话季期]|更新至|更至|连载|电视剧|剧集|美剧|韩剧|日剧|国产剧|港剧|台剧|泰剧|英剧|番剧|综艺|Season\s*\d+|(?:^|[^A-Za-z0-9])S\d{1,2}(?:E\d{1,4}|[-~至]S?\d{1,2}|$|[^A-Za-z0-9]))/i;
+var RE_SEARCH_MOVIE_CUE = /(?:电影版|剧场版|劇場版|大电影|独立电影|电影\s*\d{4})/i;
+var RE_COLLECTION_CUE = /(?:合集|系列|部曲|全集|打包|\d+\s*[-~至+]\s*\d+)/i;
+var RE_LATIN_TECH_ONLY = /^(?:4K|2160P|1080P|720P|UHD|FHD|HDR10\+?|HDR|DV|REMUX|BLU-?RAY|WEB-DL|WEBRIP|HDTV|IMAX|DTS|ATMOS|HEVC|H\.?265|X265|AAC)+$/i;
 var ENGLISH_TITLE_MINOR_WORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -3362,7 +4401,7 @@ function pickSearchDisplayTitle(primaryText, fallbackText = "") {
   const chars = Array.from(firstLine);
   return chars.length > MAX_SEARCH_TITLE_CHARS ? `${chars.slice(0, MAX_SEARCH_TITLE_CHARS - 1).join("")}…` : chars.join("");
 }
-function buildSearchHit({ rawLink, title, password = "", channel = "", datetime = "", detailText = "" }) {
+function buildSearchHit({ rawLink, title, password = "", channel = "", datetime = "", detailText = "", matchText = "" }) {
   const fixedLink = String(rawLink || "").replace(/pan\.qoark\.cn\//gi, "pan.quark.cn/");
   const parsed = parseShareLink(fixedLink, password);
   if (!parsed) return null;
@@ -3378,6 +4417,7 @@ function buildSearchHit({ rawLink, title, password = "", channel = "", datetime 
     title: displayTitle,
     cleanTitle: cleaned.title || displayTitle,
     rawText: cleanDetail.replace(/\s+/g, " ").trim().slice(0, 240),
+    matchText: String(matchText || "").slice(0, 600),
     year: fallbackYear,
     link: parsed.rawUrl,
     password: resolvedPassword,
@@ -3387,7 +4427,8 @@ function buildSearchHit({ rawLink, title, password = "", channel = "", datetime 
     datetime: String(datetime || ""),
     size: extractReleaseSize(cleanDetail),
     tags: extractReleaseTags(`${displayTitle} ${cleanDetail}`),
-    warning: detectReleaseWarning(cleanDetail)
+    warning: detectReleaseWarning(cleanDetail),
+    verified: false
   };
 }
 function extractBalancedMessageTextBlocks(segmentHtml) {
@@ -3533,13 +4574,263 @@ function buildMelostRequest(keyword, pageNum, timeoutMs = 3500) {
     body: { q, page: pageNum, size: 40 }
   };
 }
-function buildWpysRequest(keyword, timeoutMs = 2600) {
+function buildWpysRequest(keyword, timeoutMs = 2200) {
   return {
     url: `https://wpys.cc/s/${encodeURIComponent(keyword)}.html`,
     method: "GET",
     timeoutMs,
     headers: { "User-Agent": SEARCH_UA, Referer: "https://wpys.cc/" }
   };
+}
+function buildAipanSearchRequest(keyword, timeoutMs = 2200) {
+  return {
+    url: `https://www.aipan.me/api/movies/search?q=${encodeURIComponent(keyword)}`,
+    method: "GET",
+    timeoutMs,
+    headers: {
+      "User-Agent": SEARCH_UA,
+      Referer: "https://www.aipan.me/",
+      Origin: "https://www.aipan.me",
+      Accept: "application/json"
+    }
+  };
+}
+function buildAipanDetailRequest(movieId, timeoutMs = 2500) {
+  const id = encodeURIComponent(String(movieId || ""));
+  return {
+    url: `https://www.aipan.me/api/movies/detail/${id}`,
+    method: "GET",
+    timeoutMs,
+    headers: {
+      "User-Agent": SEARCH_UA,
+      Referer: `https://www.aipan.me/movie/${id}`,
+      Origin: "https://www.aipan.me",
+      Accept: "application/json"
+    }
+  };
+}
+function normalizeMatchText(s) {
+  return String(s || "").toLowerCase().replace(/[\s._\-–—:：·‧・,，、。!！?？'’"“”()（）[\]【】《》/\\|｜+＋]+/g, "");
+}
+function cnDigitValue(ch) {
+  const map = { 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  return map[ch] || 0;
+}
+function splitTrailingSequelNum(normKw) {
+  if (!normKw || RE_PURE_YEAR.test(normKw)) return null;
+  const cnMatch = normKw.match(RE_TRAILING_PART_CN);
+  if (cnMatch && cnMatch.index > 0) {
+    const base2 = normKw.slice(0, cnMatch.index);
+    const n2 = cnDigitValue(cnMatch[1]);
+    if (Array.from(base2).length >= 2 && n2 >= 2) return { base: base2, num: n2 };
+  }
+  const romMatch = normKw.match(RE_TRAILING_ROMAN);
+  if (romMatch && romMatch.index > 0) {
+    const base2 = normKw.slice(0, romMatch.index);
+    const r = romMatch[1].toLowerCase();
+    const n2 = r === "ii" ? 2 : r === "iii" ? 3 : r === "iv" ? 4 : 0;
+    if (Array.from(base2).length >= 2 && n2 >= 2) return { base: base2, num: n2 };
+  }
+  const base = normKw.replace(/\d+$/, "");
+  if (!base || base === normKw || Array.from(base).length < 2) return null;
+  const n = parseInt(normKw.slice(base.length), 10);
+  if (!Number.isFinite(n) || n < 1 || n > 20) return null;
+  return { base, num: n };
+}
+function matchesSequelRange(title, normKw) {
+  const split = splitTrailingSequelNum(normKw);
+  if (!split) return false;
+  const noDates = String(title || "").replace(RE_ISO_DATE, " ");
+  const normTitle = normalizeMatchText(noDates);
+  if (!normTitle.includes(split.base)) return false;
+  const { title: cleanTitle } = cleanMediaTitle(noDates);
+  const normClean = normalizeMatchText(cleanTitle);
+  const altClean = RE_PINYIN_LEAD_CJK.test(cleanTitle) ? normClean.slice(1) : normClean;
+  if (normClean && !normClean.startsWith(split.base) && !altClean.startsWith(split.base)) return false;
+  RE_SEQUEL_RANGE.lastIndex = 0;
+  let m;
+  while ((m = RE_SEQUEL_RANGE.exec(noDates)) !== null) {
+    const lo = parseInt(m[1], 10);
+    const hi = parseInt(m[2], 10);
+    if (lo < hi && hi <= 10 && lo <= split.num && split.num <= hi) return true;
+  }
+  return false;
+}
+function hasExactSubtitleSegment(cleanTitle, normKw) {
+  if (!cleanTitle || !normKw) return false;
+  const parts = String(cleanTitle).split(/[:：·\-－—/｜|]+/);
+  if (parts.length < 2) return false;
+  for (let i = 1; i < parts.length; i++) {
+    if (normalizeMatchText(parts[i]) === normKw) return true;
+  }
+  return false;
+}
+function matchTextHasCleanTitleMatch(matchText, normKw) {
+  if (!matchText || !normKw || Array.from(normKw).length < 4) return false;
+  for (const line of String(matchText).split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const entry = trimmed.replace(/^(?:file|dir|folder):/i, "").replace(RE_TRAILING_SIZE_HINT, "").trim();
+    if (!entry) continue;
+    const cleaned = cleanMediaTitle(entry).title;
+    const normEntry = normalizeMatchText(cleaned);
+    if (!normEntry) continue;
+    if (normEntry === normKw || Array.from(normKw).length >= 6 && normEntry.startsWith(normKw)) {
+      return true;
+    }
+  }
+  return false;
+}
+function sanitizeLatinOriginal(raw) {
+  const s = String(raw || "").trim();
+  if (!s || hasCJKChar(s)) return "";
+  const cleaned = s.replace(/[【】\[\]()（）]+/g, " ").replace(/\s+/g, " ").trim();
+  if (cleaned.length < 3 || cleaned.length > 60) return "";
+  if (!/[A-Za-z]{2,}/.test(cleaned)) return "";
+  if (RE_LATIN_TECH_ONLY.test(cleaned.replace(/\s+/g, ""))) return "";
+  return normalizeEnglishTitleCase(cleaned);
+}
+function selectAipanMovies(searchPayload, keyword) {
+  const movies = Array.isArray(searchPayload?.movies) ? searchPayload.movies : [];
+  if (movies.length === 0) return [];
+  const normKw = normalizeMatchText(keyword);
+  const kwIsPureYear = RE_PURE_YEAR.test(normKw);
+  const kwSplit = splitTrailingSequelNum(normKw);
+  const scored = [];
+  for (const mv of movies) {
+    const id = String(mv?.id || "").trim();
+    if (!id) continue;
+    if (Array.isArray(mv.panKinds) && !mv.panKinds.some((k) => isSupportedProvider(String(k || "").toLowerCase()))) {
+      continue;
+    }
+    const rawTitle = String(mv.title || "").trim();
+    const rawSub = String(mv.subtitle || "").trim();
+    const normTitle = normalizeMatchText(rawTitle);
+    const normSub = normalizeMatchText(rawSub);
+    const normLead = normalizeMatchText(rawTitle.split(/\s+/)[0] || "");
+    let score = 0;
+    if (kwIsPureYear) {
+      if (normLead === normKw || normTitle === normKw) score = 100;
+      else if (normTitle.startsWith(normKw) || normSub.startsWith(normKw)) score = 80;
+      else continue;
+    } else if (normKw && (normTitle || normSub)) {
+      if (normLead === normKw || normTitle === normKw || normSub === normKw) score = 100;
+      else if (normTitle.startsWith(normKw) || normSub.startsWith(normKw) || normLead && normKw.startsWith(normLead)) {
+        score = 85;
+      } else if (normTitle.includes(normKw) || normSub.includes(normKw)) {
+        score = 72;
+      } else if (kwSplit && kwSplit.num >= 2 && (normTitle.startsWith(kwSplit.base) || normSub.startsWith(kwSplit.base))) {
+        score = 70;
+      }
+    }
+    if (score > 0 || !kwIsPureYear && movies.length <= 2) {
+      scored.push({ id, title: rawTitle, subtitle: rawSub, year: Number(mv.year || 0) || 0, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 2);
+}
+function extractExpandedMovieQuery(aipanMovies, keyword) {
+  const normKw = normalizeMatchText(keyword);
+  if (!normKw || RE_PURE_YEAR.test(normKw) || !Array.isArray(aipanMovies)) return "";
+  const kwSplit = splitTrailingSequelNum(normKw);
+  for (const mv of aipanMovies) {
+    const rawTitle = String(mv.title || "").trim();
+    const rawSub = String(mv.subtitle || "").trim();
+    const firstToken = rawTitle.split(/\s+/)[0] || "";
+    const cleaned = cleanMediaTitle(firstToken).title || firstToken;
+    const normCand = normalizeMatchText(cleaned);
+    if (!normCand || normCand === normKw || cleaned.length > 24) continue;
+    const normFull = normalizeMatchText(rawTitle);
+    const normSub = normalizeMatchText(rawSub);
+    if (normCand.includes(normKw)) return cleaned;
+    if (normSub && normSub.includes(normKw)) return cleaned;
+    if (normFull.includes(normKw) && hasCJKChar(cleaned)) return cleaned;
+    if (kwSplit && kwSplit.num >= 2 && normCand.startsWith(kwSplit.base) && normCand !== kwSplit.base) {
+      return cleaned;
+    }
+  }
+  return "";
+}
+function extractLatinTitleFromAipanMovies(aipanMovies) {
+  if (!Array.isArray(aipanMovies)) return "";
+  for (const mv of aipanMovies) {
+    const rawTitle = String(mv?.title || "").trim();
+    const m = rawTitle.match(/[A-Za-z][A-Za-z0-9\s:'’\-&.!]{2,55}/);
+    if (m?.[0]) {
+      const cand = sanitizeLatinOriginal(m[0]);
+      if (cand) return cand;
+    }
+  }
+  return "";
+}
+function deriveWave1AltQuery(keyword, resolved) {
+  if (!resolved) return "";
+  const normKw = normalizeMatchText(keyword);
+  if (!normKw || RE_PURE_YEAR.test(normKw)) return "";
+  const kwSplit = splitTrailingSequelNum(normKw);
+  const hintTitle = String(resolved.title || "").trim();
+  const hintOrig = String(resolved.originalTitle || "").trim();
+  const hintMediaType = String(resolved.mediaType || "").toLowerCase();
+  if (hintTitle && hasCJKChar(hintTitle) && hintTitle.length <= 24) {
+    const normHint = normalizeMatchText(hintTitle);
+    if (normHint && normHint !== normKw) {
+      if (!hasCJKChar(keyword)) return hintTitle;
+      if (normHint.includes(normKw)) return hintTitle;
+      if (kwSplit && kwSplit.num >= 2 && normHint.startsWith(kwSplit.base) && normHint !== kwSplit.base) {
+        return hintTitle;
+      }
+    }
+  }
+  if (hasCJKChar(keyword) && hintMediaType === "tv") {
+    const latinCand = sanitizeLatinOriginal(hintOrig);
+    if (latinCand) return latinCand;
+  }
+  return "";
+}
+function parseAipanDetailPayload(detail) {
+  if (!detail || !Array.isArray(detail.panLinks)) return [];
+  const baseTitle = pickSearchDisplayTitle(String(detail.title || ""));
+  const year = Number(detail.year || 0) || 0;
+  const matchText = [detail.title, detail.aka].filter(Boolean).join(" ").trim();
+  const rawDt = String(detail.updatedAt || detail.addedAt || "").trim();
+  const dt = rawDt.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})$/, "$1T$2+08:00");
+  const leadToken = normalizeMatchText((baseTitle.split(/\s+/)[0] || "").replace(/\[[^\]]*\]/g, ""));
+  const fallbackTitle = year > 0 && baseTitle && !baseTitle.includes(String(year)) ? `${baseTitle} (${year})` : baseTitle;
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const p of detail.panLinks) {
+    if (!p) continue;
+    const rawLink = String(p.url || p.link || "").replace(/pan\.qoark\.cn\//i, "pan.quark.cn/");
+    const linkTitle = String(p.title || "").trim();
+    let rawTitle = fallbackTitle;
+    if (linkTitle) {
+      const normLinkTitle = normalizeMatchText(linkTitle);
+      if (leadToken && Array.from(leadToken).length >= 2 && !normLinkTitle.includes(leadToken)) {
+        rawTitle = fallbackTitle ? `${fallbackTitle} ${linkTitle}` : linkTitle;
+      } else {
+        rawTitle = linkTitle;
+      }
+    }
+    const titleExt = fileExt(rawTitle);
+    if (titleExt && NON_VIDEO_EXTENSIONS.has(titleExt)) continue;
+    const sizeLabel = String(p.sizeLabel || p.size || "").trim();
+    const detailText = [rawTitle, sizeLabel, baseTitle].filter(Boolean).join(" ");
+    const hit = buildSearchHit({
+      rawLink,
+      title: rawTitle,
+      password: String(p.passcode || p.pwd || p.code || p.password || "").trim(),
+      channel: "爱盘影视",
+      datetime: dt,
+      detailText,
+      matchText
+    });
+    if (hit && !seen.has(hit.shareKey)) {
+      seen.add(hit.shareKey);
+      out.push(hit);
+    }
+  }
+  return out;
 }
 function parseWpysHtml(html) {
   const src = String(html || "");
@@ -3557,6 +4848,8 @@ function parseWpysHtml(html) {
       /(?:-(?:夸克|百度|阿里|迅雷|UC|115|光鸭)(?:网盘资源)?)+$/i,
       ""
     );
+    const titleExt = fileExt(rawTitle);
+    if (titleExt && NON_VIDEO_EXTENSIONS.has(titleExt)) continue;
     const rawLink = decodeHtmlText(cm[2].replace(/\\'/g, "'")).trim();
     const rawPwd = decodeHtmlText(cm[3].replace(/\\'/g, "'")).replace(/#+$/, "").trim();
     const tm = chunk.match(reTime);
@@ -3576,6 +4869,57 @@ function parseWpysHtml(html) {
   }
   return out;
 }
+function melostHasOnlyNonVideoFiles(filesText) {
+  const text = String(filesText || "").trim();
+  if (!text) return false;
+  let hasDir = false;
+  let hasVideo = false;
+  let fatalNonVideo = 0;
+  let totalFiles = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^(?:dir|folder):/i.test(trimmed)) {
+      hasDir = true;
+      continue;
+    }
+    const entry = trimmed.replace(/^file:/i, "").replace(RE_TRAILING_SIZE_HINT, "").trim();
+    if (!entry) continue;
+    const leaf = entry.split(/[/\\]/).pop() || entry;
+    if (isVideoFilename(leaf)) {
+      hasVideo = true;
+      return false;
+    }
+    const ext = fileExt(leaf);
+    if (!ext) continue;
+    totalFiles += 1;
+    if (NON_VIDEO_EXTENSIONS.has(ext) && !SIDECAR_EXTENSIONS.has(ext)) {
+      fatalNonVideo += 1;
+    }
+  }
+  if (hasVideo) return false;
+  if (fatalNonVideo > 0 && !hasDir) return true;
+  if (totalFiles > 0 && !hasDir && fatalNonVideo === totalFiles) return true;
+  return false;
+}
+function melostFilesAllMismatchExpected(matchText, title, expected) {
+  if (!matchText || !expected) return false;
+  const mergedExp = { ...expected, rawTitle: title || expected.rawTitle || expected.title };
+  let videoCount = 0;
+  let mismatchCount = 0;
+  for (const rawLine of String(matchText).split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^(?:dir|folder):/i.test(trimmed)) continue;
+    const entry = trimmed.replace(/^file:/i, "").replace(RE_TRAILING_SIZE_HINT, "").trim();
+    const leaf = entry.split(/[/\\]/).pop() || entry;
+    if (!isVideoFilename(leaf)) continue;
+    videoCount += 1;
+    if (isVideoFilenameMismatch(leaf, mergedExp)) {
+      mismatchCount += 1;
+    }
+  }
+  return videoCount > 0 && mismatchCount === videoCount;
+}
 function parseMelostPayload(payload, pageNum) {
   const rows = Array.isArray(payload?.data?.list) ? payload.data.list : [];
   const items = [];
@@ -3583,13 +4927,12 @@ function parseMelostPayload(payload, pageNum) {
   for (const row of rows) {
     const rawTitle = decodeHtmlText(row?.disk_name || row?.title || "");
     const filesText = decodeHtmlText(Array.isArray(row?.files) ? row.files.join("\n") : row?.files || "");
-    const exts = Array.from(filesText.matchAll(/\.([a-z0-9]{2,5})\s*$/gim), (m) => m[1].toLowerCase());
-    if (exts.length > 0 && exts.every((ext) => NON_VIDEO_ONLY_EXT_RE.test(ext))) {
+    if (melostHasOnlyNonVideoFiles(filesText)) {
       continue;
     }
     const rawDate = String(row?.update_time || row?.shared_time || "").trim();
     const datetime = rawDate.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})$/, "$1T$2+08:00");
-    const firstVideoLine = filesText.split(/\r?\n/).map((l) => l.trim().replace(/^file:\s*/i, "")).find((l) => isVideoFilename(l));
+    const firstVideoLine = filesText.split(/\r?\n/).map((l) => l.trim().replace(/^file:\s*/i, "").replace(RE_TRAILING_SIZE_HINT, "").trim()).find((l) => isVideoFilename(l));
     const videoHint = firstVideoLine ? firstVideoLine.split(/[/\\]/).pop().replace(/\.[a-z0-9]+$/i, "").replace(/[\s._-]+(?:S\d+E\d+|2160P|1080P|720P|4K)\b.*/i, "").replace(/[._]+/g, " ") : "";
     const hit = buildSearchHit({
       rawLink: row?.link || row?.url || "",
@@ -3598,7 +4941,8 @@ function parseMelostPayload(payload, pageNum) {
       channel: "Melost",
       datetime,
       detailText: `${rawTitle}
-${filesText}`
+${filesText}`,
+      matchText: filesText
     });
     if (hit && !seen.has(hit.shareKey)) {
       seen.add(hit.shareKey);
@@ -3651,6 +4995,8 @@ function mergeDuplicateHit(existing, incoming) {
   }
   if (!next.size && incoming.size) next.size = incoming.size;
   if (!next.warning && incoming.warning) next.warning = incoming.warning;
+  if (!next.matchText && incoming.matchText) next.matchText = incoming.matchText;
+  if (incoming.verified) next.verified = true;
   if ((incoming.datetime || "") > (next.datetime || "")) next.datetime = incoming.datetime;
   if (incoming.tags?.length) {
     const mergedTags = [.../* @__PURE__ */ new Set([...next.tags || [], ...incoming.tags])].slice(0, 4);
@@ -3674,26 +5020,242 @@ function computeQualityScore(item) {
   if (tags.has("内封简繁") || tags.has("中字")) score += 8;
   if (tags.has("国粤双语")) score += 6;
   if (tags.has("60fps") || tags.has("高码")) score += 5;
-  if (item.warning) score -= 35;
+  if (item.warning) score -= 600;
   const bytes = parseSizeToBytes(item.size);
   if (bytes > 0) {
     score += Math.min(15, Math.round(bytes / (4 * 1024 ** 3)));
   }
   return score;
 }
-function computeRelevanceScore(item, keyword) {
-  const q = String(keyword || "").trim().toLowerCase();
-  if (!q) return 0;
-  const t = String(item.cleanTitle || item.title || "").toLowerCase();
-  let score = 0;
-  if (t === q) score += 60;
-  else if (t.startsWith(q)) score += 35;
-  else if (t.includes(q)) score += 20;
-  if (item.verified) score += 15;
-  if (!item.warning) score += 10;
-  return score + Math.round(computeQualityScore(item) * 0.4);
+function recencyScore(datetimeStr) {
+  const s = String(datetimeStr || "").trim();
+  if (!s) return 0;
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return 0;
+  const ageDays = Math.max(0, (Date.now() - ms) / 864e5);
+  if (ageDays <= 14) return 75;
+  if (ageDays <= 60) return 50;
+  if (ageDays <= 180) return 28;
+  if (ageDays <= 365) return 12;
+  return 0;
 }
-function sortCloudSearchResults(items, sort = "default", keyword = "") {
+function scoreSingleKeyword(item, keyword, resolved = null) {
+  const normKw = normalizeMatchText(keyword);
+  if (!normKw) return 0;
+  const title = String(item.title || "");
+  const matchText = String(item.matchText || "");
+  const { title: cleanTitle } = cleanMediaTitle(title);
+  const normClean = normalizeMatchText(cleanTitle);
+  const normRaw = normalizeMatchText(title);
+  const cleanNorms = [];
+  if (normClean) cleanNorms.push(normClean);
+  if (RE_PINYIN_LEAD_CJK.test(cleanTitle) && normClean.length > 1) {
+    cleanNorms.push(normClean.slice(1));
+  }
+  const embedM = normClean.match(RE_EMBED_SEQUEL_DIGIT);
+  if (embedM) {
+    cleanNorms.push(embedM[1] + embedM[3]);
+  }
+  const cjkLead = cleanTitle.split(/\s+/)[0] || "";
+  if (cjkLead && cjkLead !== cleanTitle && hasCJKChar(cjkLead)) {
+    const nl = normalizeMatchText(cjkLead);
+    if (nl && !cleanNorms.includes(nl)) cleanNorms.push(nl);
+  }
+  let extraPenalty = 0;
+  if (RE_SEARCH_BONUS_NOISE.test(title) && !RE_SEARCH_BONUS_NOISE.test(keyword)) {
+    extraPenalty -= 620;
+  }
+  if (RE_MOCKBUSTER_SPAM.test(title) && !RE_MOCKBUSTER_SPAM.test(keyword)) {
+    extraPenalty -= 420;
+  }
+  let metaAdjust = 0;
+  if (resolved) {
+    const resYear = Number(resolved.year || 0);
+    if (resYear > 0) {
+      const combined = `${title} ${matchText}`;
+      if (combined.includes(String(resYear)) || combined.includes(String(resYear - 1)) || combined.includes(String(resYear + 1))) {
+        metaAdjust += 180;
+      } else {
+        const ty = extractBestYear(title);
+        if (resolved.mediaType === "tv") {
+          if (ty > 0 && ty < resYear - 1) metaAdjust -= 260;
+        } else if (ty > 0 && Math.abs(ty - resYear) >= 3) {
+          metaAdjust -= 260;
+        }
+      }
+    }
+    if (resolved.mediaType === "movie" && RE_SEARCH_TV_CUE.test(title) && !RE_SEARCH_MOVIE_CUE.test(title)) {
+      metaAdjust -= 220;
+    } else if (resolved.mediaType === "tv" && RE_SEARCH_MOVIE_CUE.test(title) && !RE_SEARCH_TV_CUE.test(title)) {
+      metaAdjust -= 220;
+    }
+  }
+  if (RE_PURE_YEAR.test(normKw)) {
+    for (const cn of cleanNorms) {
+      if (cn === normKw) return 900 + extraPenalty + metaAdjust;
+      if (cn.startsWith(normKw) && Array.from(cn).length <= Array.from(normKw).length + 6) {
+        return 760 + extraPenalty + metaAdjust;
+      }
+    }
+    return -900 + metaAdjust;
+  }
+  const kwSplit = splitTrailingSequelNum(normKw);
+  for (const cn of cleanNorms) {
+    if (cn === normKw) return 900 + extraPenalty + metaAdjust;
+  }
+  if (matchesSequelRange(title, normKw)) return 760 + extraPenalty + metaAdjust;
+  if (kwSplit) {
+    for (const cn of cleanNorms) {
+      const itSplit = splitTrailingSequelNum(cn);
+      if (itSplit && itSplit.base === kwSplit.base) {
+        if (itSplit.num === kwSplit.num) return 890 + extraPenalty + metaAdjust;
+        return -240 + extraPenalty + metaAdjust;
+      }
+      if (cn === kwSplit.base) {
+        return -200 + extraPenalty + metaAdjust;
+      }
+    }
+  }
+  if (hasExactSubtitleSegment(cleanTitle, normKw)) {
+    return 820 + extraPenalty + metaAdjust;
+  }
+  const kwEndsDigit = /\d$/.test(normKw);
+  for (const cn of cleanNorms) {
+    if (cn.startsWith(normKw)) {
+      const rest = cn.slice(normKw.length);
+      if (kwEndsDigit && /^\d/.test(rest)) continue;
+      if (rest.startsWith("20岁") || rest.includes("综艺")) return 260 + extraPenalty + metaAdjust;
+      if (!kwSplit && /^\d/.test(rest)) return 460 + extraPenalty + metaAdjust;
+      return 640 + extraPenalty + metaAdjust;
+    }
+  }
+  if (cleanNorms.some((cn) => cn.includes(normKw)) || normRaw.includes(normKw)) {
+    return 240 + extraPenalty + metaAdjust;
+  }
+  if (matchText && matchTextHasCleanTitleMatch(matchText, normKw)) {
+    return 520 + extraPenalty + metaAdjust;
+  }
+  if (matchText && normalizeMatchText(matchText).includes(normKw)) {
+    return 220 + extraPenalty + metaAdjust;
+  }
+  if (resolved?.originalTitle) {
+    const normOrig = normalizeMatchText(resolved.originalTitle);
+    if (Array.from(normOrig).length >= 3 && (normRaw.includes(normOrig) || matchText && normalizeMatchText(matchText).includes(normOrig))) {
+      return 320 + extraPenalty + metaAdjust;
+    }
+  }
+  if (kwSplit && Array.from(kwSplit.base).length >= 2) {
+    for (const cn of cleanNorms) {
+      if (cn.startsWith(kwSplit.base) && cn !== kwSplit.base) {
+        return 140 + extraPenalty + metaAdjust;
+      }
+    }
+  }
+  return -900 + metaAdjust;
+}
+function keywordRelevanceScore(item, keyword, resolved = null, aliasQueries = []) {
+  let best = scoreSingleKeyword(item, keyword, resolved);
+  if (Array.isArray(aliasQueries)) {
+    for (const alias of aliasQueries) {
+      if (!alias || alias === keyword) continue;
+      const s = scoreSingleKeyword(item, alias, resolved);
+      if (s > best) best = s;
+    }
+  }
+  return best;
+}
+function filterRelevantSearchItems(items, keyword, resolved = null, aliasQueries = []) {
+  const normKw = normalizeMatchText(keyword);
+  if (!normKw || !Array.isArray(items) || items.length === 0) return items || [];
+  const videoCandidates = items.filter((it) => !isNonVideoNoiseItem(it, keyword));
+  const pool = videoCandidates.length > 0 ? videoCandidates : items;
+  if (resolved) {
+    const normOrig = normalizeMatchText(resolved.originalTitle || "");
+    const strict = [];
+    for (const it of pool) {
+      const { title: cleanTitle } = cleanMediaTitle(it.title);
+      const normClean = normalizeMatchText(cleanTitle);
+      const normRaw = normalizeMatchText(it.title);
+      const normFiles = normalizeMatchText(it.matchText || "");
+      const relScore = keywordRelevanceScore(it, keyword, resolved, aliasQueries);
+      const titleMatch = relScore >= 100 || Array.from(normOrig).length >= 3 && (normRaw.includes(normOrig) || normFiles && normFiles.includes(normOrig)) || normClean && normClean === normKw;
+      if (!titleMatch) continue;
+      const isCollection = RE_COLLECTION_CUE.test(it.title);
+      if (resolved.strictType !== false && !isCollection) {
+        if (resolved.mediaType === "movie" && RE_SEARCH_TV_CUE.test(it.title) && !RE_SEARCH_MOVIE_CUE.test(it.title)) {
+          continue;
+        }
+        if (resolved.mediaType === "tv" && RE_SEARCH_MOVIE_CUE.test(it.title) && !RE_SEARCH_TV_CUE.test(it.title)) {
+          continue;
+        }
+      }
+      const resYear = Number(resolved.year || 0);
+      if (resolved.strictYear !== false && resYear > 0 && !isCollection) {
+        const combined = `${it.title} ${it.matchText || ""}`;
+        const hasNearYear = combined.includes(String(resYear)) || combined.includes(String(resYear - 1)) || combined.includes(String(resYear + 1));
+        if (!hasNearYear) {
+          const ty = extractBestYear(it.title);
+          if (resolved.mediaType === "tv") {
+            if (ty > 0 && ty < resYear - 1) continue;
+          } else if (ty > 0 && Math.abs(ty - resYear) >= 3) {
+            continue;
+          }
+        }
+      }
+      if (relScore > 0) strict.push(it);
+    }
+    if (strict.length > 0 || RE_PURE_YEAR.test(normKw)) return strict;
+  }
+  const scored = pool.map((it) => ({
+    it,
+    score: keywordRelevanceScore(it, keyword, resolved, aliasQueries)
+  }));
+  const hasStrong = scored.some((s) => s.score >= 640);
+  if (hasStrong) {
+    const strongFiltered = scored.filter((s) => s.score >= 240).map((s) => s.it);
+    if (strongFiltered.length > 0) return strongFiltered;
+  }
+  const relevant = scored.filter((s) => s.score >= 100).map((s) => s.it);
+  return relevant.length > 0 ? relevant : RE_PURE_YEAR.test(normKw) ? [] : pool;
+}
+function annotateObfuscatedTitles(items, query, resolved = null, aliasQueries = []) {
+  const displayTarget = pickSearchDisplayTitle(String(resolved?.title || query || ""));
+  const normTarget = normalizeMatchText(displayTarget);
+  if (!displayTarget || !normTarget || RE_PURE_YEAR.test(normTarget)) return;
+  const normQuery = normalizeMatchText(query);
+  const knownNorms = [];
+  const addNorm = (s) => {
+    const n = normalizeMatchText(s);
+    if (n && Array.from(n).length >= 2 && !knownNorms.includes(n)) knownNorms.push(n);
+  };
+  addNorm(displayTarget);
+  addNorm(query);
+  if (resolved?.originalTitle) addNorm(resolved.originalTitle);
+  if (Array.isArray(resolved?.altTitles)) {
+    for (const a of resolved.altTitles) addNorm(a);
+  }
+  if (Array.isArray(aliasQueries)) {
+    for (const a of aliasQueries) addNorm(a);
+  }
+  for (const it of items || []) {
+    if (!it || !it.title) continue;
+    const normTitle = normalizeMatchText(it.title);
+    if (!normTitle) continue;
+    if (knownNorms.some((kn) => normTitle.includes(kn))) continue;
+    if (normQuery && matchesSequelRange(it.title, normQuery)) continue;
+    if (hasCJKChar(displayTarget) && hasSharedCJKBigram(it.title, displayTarget)) continue;
+    it.title = `${displayTarget} (${it.title})`;
+    it.cleanTitle = displayTarget;
+  }
+}
+function computeRelevanceScore(item, keyword, resolved = null, aliasQueries = []) {
+  const rel = keywordRelevanceScore(item, keyword, resolved, aliasQueries);
+  const verifiedBonus = item.verified ? 120 : 0;
+  const quality = computeQualityScore(item);
+  const recency = recencyScore(item.datetime);
+  return rel + verifiedBonus + quality + recency;
+}
+function sortCloudSearchResults(items, sort = "default", keyword = "", resolved = null, aliasQueries = []) {
   const list = [...items || []];
   if (sort === "latest") {
     list.sort((a, b) => String(b.datetime || "").localeCompare(String(a.datetime || "")));
@@ -3706,12 +5268,188 @@ function sortCloudSearchResults(items, sort = "default", keyword = "") {
     return list;
   }
   list.sort(
-    (a, b) => computeRelevanceScore(b, keyword) - computeRelevanceScore(a, keyword) || String(b.datetime || "").localeCompare(String(a.datetime || ""))
+    (a, b) => computeRelevanceScore(b, keyword, resolved, aliasQueries) - computeRelevanceScore(a, keyword, resolved, aliasQueries) || String(b.datetime || "").localeCompare(String(a.datetime || ""))
   );
   return list;
 }
+function readVerifyCache(vKey) {
+  if (typeof host === "undefined" || typeof host?.cache?.get !== "function") return null;
+  try {
+    const res = host.cache.get(`${VERIFY_CACHE_PREFIX}${vKey}`);
+    if (!res || !res.found || !res.value) return null;
+    return JSON.parse(res.value);
+  } catch {
+    return null;
+  }
+}
+function writeVerifyCache(vKey, entry, ttlSec) {
+  if (typeof host === "undefined" || typeof host?.cache?.put !== "function") return;
+  try {
+    host.cache.put(`${VERIFY_CACHE_PREFIX}${vKey}`, JSON.stringify(entry), { ttlSec });
+  } catch {
+  }
+}
+async function verifySearchCandidates(items, { expected = null, accounts = null, deadlineMs = 0 } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const verifyDeadline = deadlineMs > 0 ? deadlineMs : Date.now() + 4500;
+  const states = items.map((it) => {
+    const vKey = `${it.shareKey}|${it.password || ""}`;
+    const cached = readVerifyCache(vKey);
+    if (cached && typeof cached === "object" && typeof cached.alive === "boolean") {
+      if (cached.alive === true && cached.sampleMeta) {
+        const mergedTags = extractReleaseTags(`${it.title} ${cached.sampleMeta}`);
+        if (mergedTags.length > (it.tags || []).length) it.tags = mergedTags;
+      }
+      return {
+        vKey,
+        checked: true,
+        alive: cached.alive,
+        warning: String(cached.warning || ""),
+        sampleMeta: String(cached.sampleMeta || "")
+      };
+    }
+    return { vKey, checked: false, alive: null, warning: "", sampleMeta: "" };
+  });
+  const pending115 = [];
+  for (let i = 0; i < items.length && pending115.length < 16; i++) {
+    if (items[i].driveType === "115" && !states[i].checked && !items[i].warning) {
+      pending115.push({ idx: i, link: items[i].link, password: items[i].password || "" });
+    }
+  }
+  if (pending115.length > 0 && Date.now() < verifyDeadline) {
+    const p115Cookie = String(accounts?.["115"]?.cookie || "");
+    const res115 = await pan115BatchCheckSharesAlive(pending115, p115Cookie);
+    for (let j = 0; j < pending115.length; j++) {
+      const st = states[pending115[j].idx];
+      const r = res115[j];
+      st.checked = true;
+      if (r && r.alive !== null) {
+        st.alive = r.alive;
+        st.warning = r.warning || "";
+        writeVerifyCache(
+          st.vKey,
+          { alive: r.alive, warning: st.warning, sampleMeta: "" },
+          r.alive ? VERIFY_ALIVE_TTL_SEC : VERIFY_DEAD_TTL_SEC
+        );
+      }
+    }
+  }
+  const quarkCookie = String(accounts?.quark?.cookie || "");
+  const runQuarkVerifyWave = async (maxCount) => {
+    if (Date.now() >= verifyDeadline) return 0;
+    const batch = [];
+    for (let i = 0; i < items.length && batch.length < maxCount; i++) {
+      if (states[i].checked || items[i].warning) continue;
+      if (items[i].driveType === "quark") {
+        batch.push({
+          idx: i,
+          link: items[i].link,
+          password: items[i].password || "",
+          expected: expected ? { ...expected, rawTitle: items[i].title } : null
+        });
+      }
+    }
+    if (batch.length === 0) return 0;
+    const qResults = await quarkBatchCheckSharesAlive(batch, quarkCookie, (slotIdx, shareTitle, videoFileName) => {
+      const itemIdx = batch[slotIdx]?.idx;
+      const targetItem = items[itemIdx];
+      if (!targetItem) return;
+      const sampleMeta = [shareTitle, videoFileName].filter(Boolean).join(" ").trim();
+      if (sampleMeta && states[itemIdx]) states[itemIdx].sampleMeta = sampleMeta;
+      const mergedTags = extractReleaseTags([targetItem.title, shareTitle, videoFileName].filter(Boolean).join(" "));
+      if (mergedTags.length > (targetItem.tags || []).length) targetItem.tags = mergedTags;
+      if (!targetItem.warning) {
+        const warn = detectReleaseWarning(shareTitle || videoFileName || "");
+        if (warn) targetItem.warning = warn;
+      }
+    });
+    let aliveCount = 0;
+    for (let j = 0; j < batch.length; j++) {
+      const st = states[batch[j].idx];
+      const res = qResults[j];
+      st.checked = true;
+      if (res === "mismatch") {
+        st.alive = false;
+        continue;
+      }
+      st.alive = res;
+      if (res === true) aliveCount += 1;
+      if (res !== null) {
+        writeVerifyCache(
+          st.vKey,
+          { alive: res, warning: "", sampleMeta: res === true ? st.sampleMeta || "" : "" },
+          res ? VERIFY_ALIVE_TTL_SEC : VERIFY_DEAD_TTL_SEC
+        );
+      }
+    }
+    return aliveCount;
+  };
+  let aliveQuark = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].driveType === "quark" && states[i].checked && states[i].alive === true) {
+      aliveQuark += 1;
+    }
+  }
+  aliveQuark += await runQuarkVerifyWave(8);
+  if (aliveQuark < 4) aliveQuark += await runQuarkVerifyWave(8);
+  if (aliveQuark === 0) await runQuarkVerifyWave(8);
+  const pendingGuangya = [];
+  for (let i = 0; i < items.length && pendingGuangya.length < 4; i++) {
+    if (!states[i].checked && !items[i].warning && items[i].driveType === "guangya") {
+      pendingGuangya.push({ idx: i, link: items[i].link, password: items[i].password || "" });
+    }
+  }
+  if (pendingGuangya.length > 0 && Date.now() < verifyDeadline) {
+    const gyResults = await guangyaBatchCheckSharesAlive(pendingGuangya, accounts?.guangya || null);
+    for (let j = 0; j < pendingGuangya.length; j++) {
+      const st = states[pendingGuangya[j].idx];
+      const alive = gyResults[j];
+      st.checked = true;
+      st.alive = alive;
+      if (alive !== null) {
+        writeVerifyCache(
+          st.vKey,
+          { alive, warning: "", sampleMeta: "" },
+          alive ? VERIFY_ALIVE_TTL_SEC : VERIFY_DEAD_TTL_SEC
+        );
+      }
+    }
+  }
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const st = states[i];
+    if (st.checked && st.alive === false) continue;
+    if (st.checked && st.alive === true) {
+      it.verified = true;
+      if (st.warning && !it.warning) it.warning = st.warning;
+    }
+    out.push(it);
+  }
+  return out;
+}
 var MAX_BATCH_REQUESTS = 8;
-var EARLY_STOP_HIT_COUNT = 30;
+var EARLY_STOP_TOTAL_HITS = 36;
+var EARLY_STOP_MIN_PER_DRIVE = 6;
+function hasEnoughBalancedHits(allByKey, driveFilter = "all") {
+  if (driveFilter && driveFilter !== "all") {
+    let count = 0;
+    for (const hit of allByKey.values()) {
+      if (hit.driveType === driveFilter) count += 1;
+    }
+    return count >= 18;
+  }
+  if (allByKey.size < EARLY_STOP_TOTAL_HITS) return false;
+  let quark = 0;
+  let p115 = 0;
+  let guangya = 0;
+  for (const hit of allByKey.values()) {
+    if (hit.driveType === "quark") quark += 1;
+    else if (hit.driveType === "115") p115 += 1;
+    else if (hit.driveType === "guangya") guangya += 1;
+  }
+  return quark >= EARLY_STOP_MIN_PER_DRIVE && p115 >= EARLY_STOP_MIN_PER_DRIVE && guangya >= EARLY_STOP_MIN_PER_DRIVE;
+}
 function buildTelegramChannelRequest(channel, keyword, pageNum, tgBeforeIn, timeoutMs) {
   const beforeParam = pageNum > 1 && tgBeforeIn?.[channel] ? `&before=${encodeURIComponent(String(tgBeforeIn[channel]))}` : "";
   return {
@@ -3731,7 +5469,10 @@ async function searchCloudResources({
   page = 1,
   cursor = null,
   isDeadLink = null,
-  transferredByShareKey = null
+  transferredByShareKey = null,
+  resolvedMedia = null,
+  verifyShares = false,
+  verifyAccounts = null
 }) {
   const q = String(keyword || "").trim();
   const pageNum = Math.max(1, Number(page) || 1);
@@ -3739,13 +5480,28 @@ async function searchCloudResources({
     return { items: [], hasMore: false, nextCursor: null };
   }
   const allByKey = /* @__PURE__ */ new Map();
-  const byKey = /* @__PURE__ */ new Map();
   const sourceErrors = [];
   let successes = 0;
   let failures = 0;
   let tgCooldownSkipped = false;
+  let melostOk = false;
   const nextCursor = { melost: false, tgBefore: /* @__PURE__ */ Object.create(null) };
-  const deadline = Date.now() + 3500;
+  const deadline = Date.now() + 4500;
+  const aliasQueries = [];
+  const addAlias = (alias) => {
+    const a = String(alias || "").trim();
+    if (a && a !== q && !aliasQueries.includes(a)) aliasQueries.push(a);
+  };
+  if (resolvedMedia?.title) addAlias(resolvedMedia.title);
+  if (resolvedMedia?.originalTitle) addAlias(resolvedMedia.originalTitle);
+  if (Array.isArray(resolvedMedia?.altTitles)) {
+    for (const a of resolvedMedia.altTitles.slice(0, 4)) addAlias(a);
+  }
+  let latinTitle = sanitizeLatinOriginal(resolvedMedia?.originalTitle || "");
+  let latinQueried = false;
+  let matchedMovies = [];
+  let aipanDetailFetched = false;
+  let expandedQuery = "";
   const collect = (list) => {
     for (const rawItem of list || []) {
       if (!rawItem || !rawItem.shareKey) continue;
@@ -3755,9 +5511,6 @@ async function searchCloudResources({
       }
       const prevAll = allByKey.get(rawItem.shareKey);
       allByKey.set(rawItem.shareKey, prevAll ? mergeDuplicateHit(prevAll, rawItem) : { ...rawItem });
-      if (driveFilter && driveFilter !== "all" && rawItem.driveType !== driveFilter) continue;
-      const existing = byKey.get(rawItem.shareKey);
-      byKey.set(rawItem.shareKey, existing ? mergeDuplicateHit(existing, rawItem) : { ...rawItem });
     }
   };
   const usePansou = Boolean(String(pansouUrl || "").trim() && pageNum === 1);
@@ -3775,15 +5528,26 @@ async function searchCloudResources({
       );
     }
   }
+  const normQ = normalizeMatchText(q);
+  const wave1MelostQuery = RE_PURE_YEAR.test(normQ) && Number(resolvedMedia?.year || 0) > 0 && String(resolvedMedia.year) !== normQ ? `${q} ${resolvedMedia.year}` : q;
+  const wave1AltQuery = useMelost && pageNum === 1 ? deriveWave1AltQuery(q, resolvedMedia) : "";
+  if (wave1AltQuery) {
+    addAlias(wave1AltQuery);
+    if (latinTitle && wave1AltQuery.toLowerCase() === latinTitle.toLowerCase()) latinQueried = true;
+  }
   const wave1Entries = [];
   if (usePansou) {
     wave1Entries.push({ kind: "pansou", req: buildPansouRequest(pansouUrl, q, 2800) });
   }
   if (useMelost) {
-    wave1Entries.push({ kind: "melost", req: buildMelostRequest(q, pageNum, 2500) });
+    wave1Entries.push({ kind: "melost", req: buildMelostRequest(wave1MelostQuery, pageNum, 2600) });
+  }
+  if (wave1AltQuery && wave1Entries.length < MAX_BATCH_REQUESTS - 3) {
+    wave1Entries.push({ kind: "melost_alt", req: buildMelostRequest(wave1AltQuery, 1, 2400) });
   }
   if (useSupplements) {
-    wave1Entries.push({ kind: "wpys", req: buildWpysRequest(q, 1800) });
+    wave1Entries.push({ kind: "wpys", req: buildWpysRequest(q, 2e3) });
+    wave1Entries.push({ kind: "aipan_search", req: buildAipanSearchRequest(q, 2e3) });
   }
   const tgWave1Count = Math.max(0, MAX_BATCH_REQUESTS - wave1Entries.length);
   const tgWave1 = tgChannels.slice(0, tgWave1Count);
@@ -3815,6 +5579,14 @@ async function searchCloudResources({
     }
     return { ok: true, netFail: false };
   };
+  const parseJsonRes = async (res) => {
+    if (!res || !res.ok) return null;
+    try {
+      return typeof res.json === "function" ? await res.json() : JSON.parse(res.body || "null");
+    } catch {
+      return null;
+    }
+  };
   if (wave1Entries.length > 0) {
     const wave1Responses = await host.fetch(wave1Entries.map((e) => e.req));
     let tgWave1Ok = 0;
@@ -3830,36 +5602,34 @@ async function searchCloudResources({
           sourceErrors.push(`PanSou: ${msg}`);
           host?.log?.warn?.("pansou search failed", { error: msg });
         } else {
-          try {
-            const data = typeof res.json === "function" ? await res.json() : JSON.parse(res.body || "null");
+          const data = await parseJsonRes(res);
+          if (data) {
             collect(parsePansouPayload(data));
             successes += 1;
-          } catch (err) {
+          } else {
             failures += 1;
-            const msg = String(err?.message || err);
-            sourceErrors.push(`PanSou: ${msg}`);
-            host?.log?.warn?.("pansou parse failed", { error: msg });
+            sourceErrors.push("PanSou: 响应解析失败");
           }
         }
       } else if (entry.kind === "melost") {
-        if (!res || !res.ok) {
+        const payload = await parseJsonRes(res);
+        if (!payload) {
           failures += 1;
           const msg = res?.error || `Melost HTTP ${res?.status || 0}`;
           sourceErrors.push(`Melost: ${msg}`);
           host?.log?.warn?.("melost search failed", { error: msg });
         } else {
-          try {
-            const payload = typeof res.json === "function" ? await res.json() : JSON.parse(res.body || "null");
-            const melostRes = parseMelostPayload(payload, pageNum);
-            collect(melostRes.items);
-            nextCursor.melost = Boolean(melostRes.hasMore);
-            successes += 1;
-          } catch (err) {
-            failures += 1;
-            const msg = String(err?.message || err);
-            sourceErrors.push(`Melost: ${msg}`);
-            host?.log?.warn?.("melost parse failed", { error: msg });
-          }
+          const melostRes = parseMelostPayload(payload, pageNum);
+          collect(melostRes.items);
+          nextCursor.melost = Boolean(melostRes.hasMore);
+          melostOk = true;
+          successes += 1;
+        }
+      } else if (entry.kind === "melost_alt") {
+        const payload = await parseJsonRes(res);
+        if (payload) {
+          collect(parseMelostPayload(payload, 1).items);
+          successes += 1;
         }
       } else if (entry.kind === "wpys") {
         if (res && res.ok) {
@@ -3871,6 +5641,20 @@ async function searchCloudResources({
               successes += 1;
             }
           } catch {
+          }
+        }
+      } else if (entry.kind === "aipan_search") {
+        const payload = await parseJsonRes(res);
+        if (payload) {
+          matchedMovies = selectAipanMovies(payload, q);
+          const exp = extractExpandedMovieQuery(matchedMovies, q);
+          if (exp) {
+            expandedQuery = exp;
+            addAlias(exp);
+          }
+          if (!latinTitle) {
+            latinTitle = extractLatinTitleFromAipanMovies(matchedMovies);
+            if (latinTitle) addAlias(latinTitle);
           }
         }
       } else if (entry.kind === "tg") {
@@ -3888,13 +5672,103 @@ async function searchCloudResources({
       });
     }
   }
-  const remainingTg = !tgTripped && allByKey.size < EARLY_STOP_HIT_COUNT ? tgChannels.slice(tgWave1.length) : [];
-  for (let i = 0; i < remainingTg.length; i += MAX_BATCH_REQUESTS) {
-    if (allByKey.size >= EARLY_STOP_HIT_COUNT) break;
+  const wave2Entries = [];
+  if (pageNum === 1 && useMelost && !melostOk) {
+    wave2Entries.push({ kind: "melost_retry", req: buildMelostRequest(wave1MelostQuery, 1, 2600) });
+  }
+  const exactMelostHits = Array.from(allByKey.values()).filter(
+    (it) => it.channel === "Melost" && scoreSingleKeyword(it, q, resolvedMedia) >= 640
+  ).length;
+  const shouldFetchAipanDetails = pageNum === 1 && matchedMovies.length > 0 && (exactMelostHits < 3 || !melostOk);
+  if (shouldFetchAipanDetails) {
+    aipanDetailFetched = true;
+    for (const mv of matchedMovies) {
+      wave2Entries.push({ kind: "aipan_detail", req: buildAipanDetailRequest(mv.id, 2200) });
+    }
+  }
+  if (pageNum === 1 && useMelost && expandedQuery && expandedQuery !== wave1AltQuery) {
+    wave2Entries.push({ kind: "melost_alt", req: buildMelostRequest(expandedQuery, 1, 2200) });
+    wave2Entries.push({ kind: "wpys", req: buildWpysRequest(expandedQuery, 1800) });
+  }
+  if (pageNum === 1 && useMelost && latinTitle && !latinQueried && hasCJKChar(q) && allByKey.size < 6 && wave2Entries.length < MAX_BATCH_REQUESTS) {
+    latinQueried = true;
+    wave2Entries.push({ kind: "melost_alt", req: buildMelostRequest(latinTitle, 1, 2200) });
+  }
+  let tgOffset = tgWave1.length;
+  if (!tgTripped && !hasEnoughBalancedHits(allByKey, driveFilter)) {
+    const freeSlots = Math.max(0, MAX_BATCH_REQUESTS - wave2Entries.length);
+    const tgWave2 = tgChannels.slice(tgOffset, tgOffset + freeSlots);
+    tgOffset += tgWave2.length;
+    for (const ch of tgWave2) {
+      wave2Entries.push({
+        kind: "tg",
+        channel: ch,
+        req: buildTelegramChannelRequest(ch, q, pageNum, tgBeforeIn, 1800)
+      });
+    }
+  }
+  if (wave2Entries.length > 0 && Date.now() < deadline) {
+    const wave2Responses = await host.fetch(wave2Entries.map((e) => e.req));
+    let tgBatchOk = 0;
+    let tgBatchNetFail = 0;
+    let tgBatchTotal = 0;
+    for (let i = 0; i < wave2Entries.length; i++) {
+      const entry = wave2Entries[i];
+      const res = wave2Responses?.[i];
+      if (entry.kind === "melost_retry") {
+        const payload = await parseJsonRes(res);
+        if (payload) {
+          const melostRes = parseMelostPayload(payload, 1);
+          collect(melostRes.items);
+          nextCursor.melost = Boolean(melostRes.hasMore);
+          melostOk = true;
+          successes += 1;
+        }
+      } else if (entry.kind === "melost_alt") {
+        const payload = await parseJsonRes(res);
+        if (payload) {
+          collect(parseMelostPayload(payload, 1).items);
+          successes += 1;
+        }
+      } else if (entry.kind === "wpys") {
+        if (res && res.ok) {
+          try {
+            const html = typeof res.text === "function" ? await res.text() : res.body || "";
+            const wHits = parseWpysHtml(html);
+            if (wHits.length > 0) {
+              collect(wHits);
+              successes += 1;
+            }
+          } catch {
+          }
+        }
+      } else if (entry.kind === "aipan_detail") {
+        const detail = await parseJsonRes(res);
+        if (detail) {
+          const parsed = parseAipanDetailPayload(detail);
+          if (parsed.length > 0) {
+            collect(parsed);
+            successes += 1;
+          }
+        }
+      } else if (entry.kind === "tg") {
+        tgBatchTotal += 1;
+        const outcome = await processTgResponse(entry.channel, res);
+        if (outcome.ok) tgBatchOk += 1;
+        if (outcome.netFail) tgBatchNetFail += 1;
+      }
+    }
+    if (tgBatchTotal > 0 && tgBatchOk === 0 && tgBatchNetFail === tgBatchTotal) {
+      tgTripped = true;
+      writeGlobalCooldown(Date.now() + TG_UNREACHABLE_COOLDOWN_MS);
+    }
+  }
+  while (!tgTripped && tgOffset < tgChannels.length && !hasEnoughBalancedHits(allByKey, driveFilter)) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 700) break;
-    const batch = remainingTg.slice(i, i + MAX_BATCH_REQUESTS);
-    const batchesLeft = Math.max(1, Math.ceil((remainingTg.length - i) / MAX_BATCH_REQUESTS));
+    const batch = tgChannels.slice(tgOffset, tgOffset + MAX_BATCH_REQUESTS);
+    tgOffset += batch.length;
+    const batchesLeft = Math.max(1, Math.ceil((tgChannels.length - tgOffset + batch.length) / MAX_BATCH_REQUESTS));
     const timeoutMs = Math.max(800, Math.min(2e3, Math.floor(remainingMs / batchesLeft)));
     const responses = await host.fetch(
       batch.map((ch) => buildTelegramChannelRequest(ch, q, pageNum, tgBeforeIn, timeoutMs))
@@ -3927,13 +5801,98 @@ async function searchCloudResources({
     const detail = sourceErrors.join("；");
     throw new Error(detail ? `网盘搜索源暂时不可用（${detail}）` : "网盘搜索源暂时不可用");
   }
-  const driveCounts = { all: allByKey.size, quark: 0, "115": 0, guangya: 0 };
-  for (const hit of allByKey.values()) {
+  const expectedMedia = {
+    title: String(resolvedMedia?.title || q),
+    originalTitle: String(resolvedMedia?.originalTitle || latinTitle || ""),
+    mediaType: String(resolvedMedia?.mediaType || "").toLowerCase(),
+    year: Number(resolvedMedia?.year || 0) || 0,
+    aliasQueries
+  };
+  let allItems = Array.from(allByKey.values()).filter(
+    (it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia)
+  );
+  allItems = filterRelevantSearchItems(allItems, q, resolvedMedia, aliasQueries);
+  allItems = sortCloudSearchResults(allItems, "default", q, resolvedMedia, aliasQueries);
+  if (verifyShares) {
+    const verifyBudgetEnd = Date.now() + 4500;
+    allItems = await verifySearchCandidates(allItems, {
+      expected: expectedMedia,
+      accounts: verifyAccounts,
+      deadlineMs: verifyBudgetEnd
+    });
+    if (pageNum === 1 && !allItems.some((it) => it.verified) && matchedMovies.length > 0 && !aipanDetailFetched) {
+      aipanDetailFetched = true;
+      let aipanRaw = [];
+      try {
+        const dSlots = await host.fetch(matchedMovies.map((mv) => buildAipanDetailRequest(mv.id, 2500)));
+        for (const dSlot of dSlots || []) {
+          const detail = await parseJsonRes(dSlot);
+          if (detail) aipanRaw.push(...parseAipanDetailPayload(detail));
+        }
+      } catch {
+      }
+      if (aipanRaw.length > 0) {
+        const seenKeys = new Set(allItems.map((it) => it.shareKey));
+        let extra = aipanRaw.filter((it) => !seenKeys.has(it.shareKey)).filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId))).filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia));
+        extra = filterRelevantSearchItems(extra, q, resolvedMedia, aliasQueries);
+        extra = sortCloudSearchResults(extra, "default", q, resolvedMedia, aliasQueries);
+        extra = await verifySearchCandidates(extra, {
+          expected: expectedMedia,
+          accounts: verifyAccounts,
+          deadlineMs: Date.now() + 3e3
+        });
+        if (extra.length > 0) {
+          for (const it of extra) {
+            if (!seenKeys.has(it.shareKey)) {
+              seenKeys.add(it.shareKey);
+              allItems.push(it);
+            }
+          }
+        }
+      }
+    }
+    if (pageNum === 1 && useMelost && !allItems.some((it) => it.verified)) {
+      const rescueQuery = !melostOk ? wave1MelostQuery : latinTitle && !latinQueried ? latinTitle : "";
+      if (rescueQuery) {
+        if (rescueQuery === latinTitle) latinQueried = true;
+        let rescueItems = [];
+        try {
+          const req = buildMelostRequest(rescueQuery, 1, 3e3);
+          const resp = await host.fetch(req.url, req);
+          const payload = await parseJsonRes(resp);
+          if (payload) rescueItems = parseMelostPayload(payload, 1).items;
+        } catch {
+        }
+        if (rescueItems.length > 0) {
+          const seenKeys = new Set(allItems.map((it) => it.shareKey));
+          let extra = rescueItems.filter((it) => !seenKeys.has(it.shareKey)).filter((it) => !isNonVideoNoiseItem(it, q)).filter((it) => !(typeof isDeadLink === "function" && isDeadLink(it.driveType, it.shareId))).filter((it) => !melostFilesAllMismatchExpected(it.matchText, it.title, expectedMedia));
+          extra = filterRelevantSearchItems(extra, q, resolvedMedia, aliasQueries);
+          extra = sortCloudSearchResults(extra, "default", q, resolvedMedia, aliasQueries);
+          extra = await verifySearchCandidates(extra, {
+            expected: expectedMedia,
+            accounts: verifyAccounts,
+            deadlineMs: Date.now() + 3e3
+          });
+          if (extra.length > 0) {
+            for (const it of extra) {
+              if (!seenKeys.has(it.shareKey)) {
+                seenKeys.add(it.shareKey);
+                allItems.push(it);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  annotateObfuscatedTitles(allItems, q, resolvedMedia, aliasQueries);
+  const driveCounts = { all: allItems.length, quark: 0, "115": 0, guangya: 0 };
+  for (const hit of allItems) {
     if (hit.driveType && Object.prototype.hasOwnProperty.call(driveCounts, hit.driveType)) {
       driveCounts[hit.driveType] += 1;
     }
   }
-  let items = Array.from(byKey.values());
+  let items = driveFilter && driveFilter !== "all" ? allItems.filter((it) => it.driveType === driveFilter) : allItems;
   if (transferredByShareKey instanceof Map && transferredByShareKey.size > 0) {
     items = items.map((it) => {
       const matched = transferredByShareKey.get(it.shareKey);
@@ -3947,7 +5906,7 @@ async function searchCloudResources({
       };
     });
   }
-  const sorted = sortCloudSearchResults(items, sort, q);
+  const sorted = sortCloudSearchResults(items, sort, q, resolvedMedia, aliasQueries);
   const hasMoreTg = Object.keys(nextCursor.tgBefore || {}).length > 0;
   const hasMore = Boolean(nextCursor.melost || hasMoreTg);
   return {
@@ -3955,7 +5914,8 @@ async function searchCloudResources({
     hasMore,
     nextCursor: hasMore ? nextCursor : null,
     tgCooldownSkipped,
-    driveCounts
+    driveCounts,
+    aliasQueries
   };
 }
 
@@ -4107,7 +6067,7 @@ function markShareDeadLink(provider, shareId, reason = "") {
   }
 }
 var RE_RETRYABLE_SHARE_ERROR = /密码|提取码|访问码|接收码|口令|登[录陆]|凭证|账号|权限|cookie|token|password|passcode|access\s*code|receive_code|原盘|ISO|压缩包|限流|频繁|网络|超时|临时|暂时|稍后|繁忙|维护|服务端|服务器|网关|timeout|timed\s*out|rate\s*limit|too\s*many\s*requests|temporar|service\s*unavailable|\b(?:401|403|408|429|5\d\d|5xx)\b/i;
-var RE_DEAD_SHARE_ERROR = /已失效|不存在|已取消|已删除|已撤销|违规|无法访问|分享链接无效|分享内没有(?:可转存|可接收|文件)|没有可生成\s*STRM|未找到可播放的视频|expired|not\s*found|removed|revoked|cancelled/i;
+var RE_DEAD_SHARE_ERROR = /已失效|不存在|已取消|已删除|已撤销|违规|无法访问|分享链接无效|分享内没有(?:可转存|可接收|文件)|没有可转存的视频|可能已被清理为空目录|没有可生成\s*STRM|未找到可播放的视频|expired|not\s*found|removed|revoked|cancelled/i;
 function shouldMarkDeadLinkOnError(errMessage) {
   const msg = String(errMessage || "").trim();
   if (!msg || RE_RETRYABLE_SHARE_ERROR.test(msg)) return false;
@@ -4870,6 +6830,8 @@ function writeMovieCollection(provider, settings, shareTitle, cleanedHint, video
   const skipExistingFids = options?.skipExistingFids || null;
   const existingPathByFid = options?.existingPathByFid || null;
   const skipTmdbLookup = Boolean(options?.skipTmdbLookup);
+  const episodeOverrides = options?.episodeOverrides || null;
+  const getVideoSe = (v) => episodeOverrides?.get(v) || extractSeasonEpisodeClassified(v.filename, v.relDir || "");
   const entries = videos.map((v) => {
     const mv = extractMovieIdentityForVideo(v);
     return { video: v, primaryTitle: mv.title, year: mv.year };
@@ -4968,6 +6930,8 @@ function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle
   const skipExistingFids = options?.skipExistingFids || null;
   const existingPathByFid = options?.existingPathByFid || null;
   const skipTmdbLookup = Boolean(options?.skipTmdbLookup);
+  const episodeOverrides = options?.episodeOverrides || null;
+  const getVideoSe = (v) => episodeOverrides?.get(v) || extractSeasonEpisodeClassified(v.filename, v.relDir || "");
   const meta = skipTmdbLookup ? (() => {
     const cleaned = cleanMediaTitle(hintTitle);
     return {
@@ -4985,8 +6949,8 @@ function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle
   const ordered = [...videos];
   if (mode === "tv") {
     ordered.sort((a, b) => {
-      const ea = extractSeasonEpisodeClassified(a.filename, a.relDir || "");
-      const eb = extractSeasonEpisodeClassified(b.filename, b.relDir || "");
+      const ea = getVideoSe(a);
+      const eb = getVideoSe(b);
       const sa = ea.season || 1;
       const sb = eb.season || 1;
       if (sa !== sb) return sa - sb;
@@ -5008,7 +6972,7 @@ function writeSingleGroup(provider, settings, mode, hintTitle, fallbackFileTitle
     const epBuckets = /* @__PURE__ */ new Map();
     for (let i = 0; i < ordered.length; i++) {
       const v = ordered[i];
-      const se = extractSeasonEpisodeClassified(v.filename, v.relDir || "");
+      const se = getVideoSe(v);
       const season = se.season || 1;
       const ep = se.episode <= 0 ? i + 1 : se.episode;
       episodePlan.push({ season, ep });
@@ -5116,7 +7080,7 @@ function writeClassifiedVideosGroup(provider, settings, shareTitle, videos, chec
     checkCancelled,
     usedPaths,
     onFileWritten,
-    options
+    classified.episodeOverrides ? { ...options || {}, episodeOverrides: classified.episodeOverrides } : options
   );
 }
 function stripShareHashSuffix(dirTitle) {
@@ -5630,6 +7594,71 @@ function mergeSyncRecordFiles(existingFiles, newFiles) {
     }
   }
   return out;
+}
+function resolveSearchTargetMetadata(keyword) {
+  const kw = String(keyword || "").trim();
+  if (!kw || typeof host.ext?.media?.resolveMetadata !== "function") return null;
+  const cacheKey = `cloud:searchmeta:v1:${kw.toLowerCase()}`;
+  const cached = readCacheJson(cacheKey);
+  if (cached && typeof cached === "object") {
+    return cached.found ? cached.meta : null;
+  }
+  const cleaned = cleanMediaTitle(kw);
+  const isPureYear = /^(?:19|20)\d{2}$/.test(kw);
+  const queryTitle = isPureYear ? kw : cleaned.title || kw;
+  const wantYear = isPureYear ? 0 : Number(cleaned.year || 0) || 0;
+  const normKw = normalizeMatchText(queryTitle);
+  if (!normKw || Array.from(normKw).length < 2) return null;
+  let candidates = [];
+  try {
+    candidates = host.ext.media.resolveMetadata({ title: queryTitle, year: wantYear || void 0 }) || [];
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    writeCacheJson(cacheKey, { found: false }, 3600);
+    return null;
+  }
+  const kwSplit = splitTrailingSequelNum(normKw);
+  const isCandidateStrongMatch = (c) => {
+    const names = [c?.Title, c?.title, c?.OriginalTitle, c?.originalTitle, ...Array.isArray(c?.AltTitles) ? c.AltTitles : []].map((n) => String(n || "").trim()).filter(Boolean);
+    for (const n of names) {
+      const nn = normalizeMatchText(n);
+      if (!nn) continue;
+      if (nn === normKw) return true;
+      if (kwSplit && kwSplit.num >= 2 && nn.startsWith(kwSplit.base) && nn !== kwSplit.base) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const matched = candidates.filter(isCandidateStrongMatch);
+  if (matched.length === 0) {
+    writeCacheJson(cacheKey, { found: false }, 3600);
+    return null;
+  }
+  const best = pickBestTmdbCandidate(matched, wantYear, kw, queryTitle) || matched[0];
+  if (!best) {
+    writeCacheJson(cacheKey, { found: false }, 3600);
+    return null;
+  }
+  const kinds = new Set(
+    matched.map((c) => String(c?.Kind || c?.mediaType || "").toLowerCase()).filter((k) => k === "movie" || k === "tv")
+  );
+  const years = new Set(matched.map((c) => candidateYear(c)).filter((y) => y > 0));
+  const bestKind = String(best.Kind || best.mediaType || "").toLowerCase();
+  const bestYear = candidateYear(best) || wantYear;
+  const meta = {
+    title: String(best.Title || best.title || queryTitle).trim(),
+    originalTitle: String(best.OriginalTitle || best.originalTitle || "").trim(),
+    altTitles: Array.isArray(best.AltTitles) ? best.AltTitles.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 6) : [],
+    mediaType: bestKind === "movie" || bestKind === "tv" ? bestKind : "",
+    year: bestYear,
+    strictType: kinds.size === 1,
+    strictYear: wantYear > 0 || years.size <= 1
+  };
+  writeCacheJson(cacheKey, { found: true, meta }, 21600);
+  return meta;
 }
 function resolveExternalSearchKeyword(rawKeyword) {
   const kw = String(rawKeyword || "").trim();
@@ -6169,8 +8198,9 @@ var backend_default = {
         };
       }
       const effectiveKeyword = resolveExternalSearchKeyword(rawKeyword);
+      const resolvedMedia = page <= 1 ? resolveSearchTargetMetadata(effectiveKeyword) : null;
       const settingsRev = Number(host?.context?.settingsRevision || 1);
-      const searchCacheKey = `cloud:search:v5:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`;
+      const searchCacheKey = `cloud:search:v6:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`;
       let baseResult = readCacheJson(searchCacheKey);
       if (!baseResult || !Array.isArray(baseResult.items)) {
         const fresh = await searchCloudResources({
@@ -6183,14 +8213,22 @@ var backend_default = {
           sort: "default",
           page,
           cursor,
-          isDeadLink: isShareDeadLink
+          isDeadLink: isShareDeadLink,
+          resolvedMedia,
+          verifyShares: true,
+          verifyAccounts: {
+            quark: getProviderAccount("quark"),
+            "115": getProviderAccount("115"),
+            guangya: getProviderAccount("guangya")
+          }
         });
         const freshItems = Array.isArray(fresh.items) ? fresh.items : [];
         baseResult = {
           items: freshItems,
           hasMore: Boolean(fresh.hasMore),
           nextCursor: fresh.nextCursor || null,
-          tgCooldownSkipped: Boolean(fresh.tgCooldownSkipped)
+          tgCooldownSkipped: Boolean(fresh.tgCooldownSkipped),
+          aliasQueries: Array.isArray(fresh.aliasQueries) ? fresh.aliasQueries : []
         };
         writeCacheJson(searchCacheKey, baseResult, SEARCH_CACHE_TTL_SEC);
       }
@@ -6217,7 +8255,13 @@ var backend_default = {
           };
         });
       }
-      const sorted = sortCloudSearchResults(filtered, sort, effectiveKeyword).slice(0, 120);
+      const sorted = sortCloudSearchResults(
+        filtered,
+        sort,
+        effectiveKeyword,
+        resolvedMedia,
+        Array.isArray(baseResult.aliasQueries) ? baseResult.aliasQueries : []
+      ).slice(0, 120);
       const enrichedItems = enrichItemsFromPosterCacheOnly(sorted, effectiveKeyword);
       return {
         items: enrichedItems,
@@ -6713,6 +8757,7 @@ async function executeProviderShareTransferAndList({
   let targetDirId = String(resumeTargetDirId || "");
   let shareTitle = String(title || resumeShareTitle || "");
   let videos = Array.isArray(preloadedVideos) ? preloadedVideos : [];
+  let targetDirWasEmpty = false;
   if (!targetDirId) {
     report(10, `正在转存到${providerLabel(provider)}...`, {
       stage: "transferring",
@@ -6729,6 +8774,7 @@ async function executeProviderShareTransferAndList({
           title
         });
         targetDirId = String(transferRes.targetDirFid || "");
+        targetDirWasEmpty = Boolean(transferRes.targetDirWasEmpty);
         if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
           patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName });
         }
@@ -6780,7 +8826,17 @@ async function executeProviderShareTransferAndList({
   if (videos.length === 0) {
     if (typeof host.sleep === "function") host.sleep(provider === "115" ? 600 : 300);
     if (provider === "quark") {
-      videos = await listQuarkVideosRecursive(latestAcc, targetDirId);
+      try {
+        videos = await listQuarkVideosRecursive(latestAcc, targetDirId);
+      } catch (err) {
+        if (targetDirWasEmpty && targetDirId) {
+          await deleteQuarkFiles(latestAcc.cookie, [targetDirId]);
+        }
+        throw err;
+      }
+      if (videos.length === 0 && targetDirWasEmpty && targetDirId) {
+        await deleteQuarkFiles(latestAcc.cookie, [targetDirId]);
+      }
     } else if (provider === "115") {
       let allFiles = [];
       for (let attempt = 0; attempt <= 3; attempt++) {
@@ -6795,7 +8851,10 @@ async function executeProviderShareTransferAndList({
       }
       if (videos.length === 0) throw new Error(classifyPan115NonVideoError(allFiles));
     } else if (provider === "guangya") {
+      const prevGyToken = latestAcc.accessToken;
+      const prevGyRefresh = latestAcc.refreshToken;
       videos = await listGuangyaVideosRecursive(latestAcc, targetDirId);
+      persistGuangyaTokenIfRefreshed(latestAcc, prevGyToken, prevGyRefresh);
     }
   }
   if (videos.length === 0) throw new Error("转存目录中未找到可播放的视频文件");

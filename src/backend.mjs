@@ -51,6 +51,7 @@ import {
   verifyPan115Cookie,
 } from "./providers/pan115.mjs"
 import {
+  deleteQuarkFiles,
   getQuarkDownloadUrl,
   listQuarkDirEntries,
   listQuarkFolders,
@@ -61,7 +62,7 @@ import {
   transferQuarkShare,
   verifyQuarkCookie,
 } from "./providers/quark.mjs"
-import { searchCloudResources, sortCloudSearchResults } from "./search.mjs"
+import { normalizeMatchText, searchCloudResources, sortCloudSearchResults, splitTrailingSequelNum } from "./search.mjs"
 
 const KV_LEGACY_ACCOUNTS = "accounts:v2"
 const KV_ACCOUNT_PREFIX = "account:v2:"
@@ -236,7 +237,7 @@ function markShareDeadLink(provider, shareId, reason = "") {
 const RE_RETRYABLE_SHARE_ERROR =
   /密码|提取码|访问码|接收码|口令|登[录陆]|凭证|账号|权限|cookie|token|password|passcode|access\s*code|receive_code|原盘|ISO|压缩包|限流|频繁|网络|超时|临时|暂时|稍后|繁忙|维护|服务端|服务器|网关|timeout|timed\s*out|rate\s*limit|too\s*many\s*requests|temporar|service\s*unavailable|\b(?:401|403|408|429|5\d\d|5xx)\b/i
 const RE_DEAD_SHARE_ERROR =
-  /已失效|不存在|已取消|已删除|已撤销|违规|无法访问|分享链接无效|分享内没有(?:可转存|可接收|文件)|没有可生成\s*STRM|未找到可播放的视频|expired|not\s*found|removed|revoked|cancelled/i
+  /已失效|不存在|已取消|已删除|已撤销|违规|无法访问|分享链接无效|分享内没有(?:可转存|可接收|文件)|没有可转存的视频|可能已被清理为空目录|没有可生成\s*STRM|未找到可播放的视频|expired|not\s*found|removed|revoked|cancelled/i
 
 function shouldMarkDeadLinkOnError(errMessage) {
   const msg = String(errMessage || "").trim()
@@ -1079,6 +1080,9 @@ function writeMovieCollection(
   const skipExistingFids = options?.skipExistingFids || null
   const existingPathByFid = options?.existingPathByFid || null
   const skipTmdbLookup = Boolean(options?.skipTmdbLookup)
+  const episodeOverrides = options?.episodeOverrides || null
+  const getVideoSe = (v) =>
+    episodeOverrides?.get(v) || extractSeasonEpisodeClassified(v.filename, v.relDir || "")
   const entries = videos.map((v) => {
     const mv = extractMovieIdentityForVideo(v)
     return { video: v, primaryTitle: mv.title, year: mv.year }
@@ -1200,6 +1204,9 @@ function writeSingleGroup(
   const skipExistingFids = options?.skipExistingFids || null
   const existingPathByFid = options?.existingPathByFid || null
   const skipTmdbLookup = Boolean(options?.skipTmdbLookup)
+  const episodeOverrides = options?.episodeOverrides || null
+  const getVideoSe = (v) =>
+    episodeOverrides?.get(v) || extractSeasonEpisodeClassified(v.filename, v.relDir || "")
   const meta = skipTmdbLookup
     ? (() => {
         const cleaned = cleanMediaTitle(hintTitle)
@@ -1220,8 +1227,8 @@ function writeSingleGroup(
   const ordered = [...videos]
   if (mode === "tv") {
     ordered.sort((a, b) => {
-      const ea = extractSeasonEpisodeClassified(a.filename, a.relDir || "")
-      const eb = extractSeasonEpisodeClassified(b.filename, b.relDir || "")
+      const ea = getVideoSe(a)
+      const eb = getVideoSe(b)
       const sa = ea.season || 1
       const sb = eb.season || 1
       if (sa !== sb) return sa - sb
@@ -1244,7 +1251,7 @@ function writeSingleGroup(
     const epBuckets = new Map()
     for (let i = 0; i < ordered.length; i++) {
       const v = ordered[i]
-      const se = extractSeasonEpisodeClassified(v.filename, v.relDir || "")
+      const se = getVideoSe(v)
       const season = se.season || 1
       const ep = se.episode <= 0 ? i + 1 : se.episode
       episodePlan.push({ season, ep })
@@ -1364,7 +1371,9 @@ function writeClassifiedVideosGroup(
     checkCancelled,
     usedPaths,
     onFileWritten,
-    options
+    classified.episodeOverrides
+      ? { ...(options || {}), episodeOverrides: classified.episodeOverrides }
+      : options
   )
 }
 
@@ -1964,6 +1973,80 @@ function mergeSyncRecordFiles(existingFiles, newFiles) {
     }
   }
   return out
+}
+
+function resolveSearchTargetMetadata(keyword) {
+  const kw = String(keyword || "").trim()
+  if (!kw || typeof host.ext?.media?.resolveMetadata !== "function") return null
+  const cacheKey = `cloud:searchmeta:v1:${kw.toLowerCase()}`
+  const cached = readCacheJson(cacheKey)
+  if (cached && typeof cached === "object") {
+    return cached.found ? cached.meta : null
+  }
+
+  const cleaned = cleanMediaTitle(kw)
+  const isPureYear = /^(?:19|20)\d{2}$/.test(kw)
+  const queryTitle = isPureYear ? kw : cleaned.title || kw
+  const wantYear = isPureYear ? 0 : Number(cleaned.year || 0) || 0
+  const normKw = normalizeMatchText(queryTitle)
+  if (!normKw || Array.from(normKw).length < 2) return null
+
+  let candidates = []
+  try {
+    candidates = host.ext.media.resolveMetadata({ title: queryTitle, year: wantYear || undefined }) || []
+  } catch {
+    return null
+  }
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    writeCacheJson(cacheKey, { found: false }, 3600)
+    return null
+  }
+
+  const kwSplit = splitTrailingSequelNum(normKw)
+  const isCandidateStrongMatch = (c) => {
+    const names = [c?.Title, c?.title, c?.OriginalTitle, c?.originalTitle, ...(Array.isArray(c?.AltTitles) ? c.AltTitles : [])]
+      .map((n) => String(n || "").trim())
+      .filter(Boolean)
+    for (const n of names) {
+      const nn = normalizeMatchText(n)
+      if (!nn) continue
+      if (nn === normKw) return true
+      if (kwSplit && kwSplit.num >= 2 && nn.startsWith(kwSplit.base) && nn !== kwSplit.base) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const matched = candidates.filter(isCandidateStrongMatch)
+  if (matched.length === 0) {
+    writeCacheJson(cacheKey, { found: false }, 3600)
+    return null
+  }
+
+  const best = pickBestTmdbCandidate(matched, wantYear, kw, queryTitle) || matched[0]
+  if (!best) {
+    writeCacheJson(cacheKey, { found: false }, 3600)
+    return null
+  }
+
+  const kinds = new Set(
+    matched.map((c) => String(c?.Kind || c?.mediaType || "").toLowerCase()).filter((k) => k === "movie" || k === "tv")
+  )
+  const years = new Set(matched.map((c) => candidateYear(c)).filter((y) => y > 0))
+  const bestKind = String(best.Kind || best.mediaType || "").toLowerCase()
+  const bestYear = candidateYear(best) || wantYear
+  const meta = {
+    title: String(best.Title || best.title || queryTitle).trim(),
+    originalTitle: String(best.OriginalTitle || best.originalTitle || "").trim(),
+    altTitles: Array.isArray(best.AltTitles) ? best.AltTitles.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 6) : [],
+    mediaType: bestKind === "movie" || bestKind === "tv" ? bestKind : "",
+    year: bestYear,
+    strictType: kinds.size === 1,
+    strictYear: wantYear > 0 || years.size <= 1,
+  }
+  writeCacheJson(cacheKey, { found: true, meta }, 21600)
+  return meta
 }
 
 function resolveExternalSearchKeyword(rawKeyword) {
@@ -2574,8 +2657,9 @@ export default {
       }
 
       const effectiveKeyword = resolveExternalSearchKeyword(rawKeyword)
+      const resolvedMedia = page <= 1 ? resolveSearchTargetMetadata(effectiveKeyword) : null
       const settingsRev = Number(host?.context?.settingsRevision || 1)
-      const searchCacheKey = `cloud:search:v5:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`
+      const searchCacheKey = `cloud:search:v6:${settingsRev}:${effectiveKeyword.toLowerCase()}:p${page}`
       let baseResult = readCacheJson(searchCacheKey)
       if (!baseResult || !Array.isArray(baseResult.items)) {
         const fresh = await searchCloudResources({
@@ -2589,6 +2673,13 @@ export default {
           page,
           cursor,
           isDeadLink: isShareDeadLink,
+          resolvedMedia,
+          verifyShares: true,
+          verifyAccounts: {
+            quark: getProviderAccount("quark"),
+            "115": getProviderAccount("115"),
+            guangya: getProviderAccount("guangya"),
+          },
         })
         const freshItems = Array.isArray(fresh.items) ? fresh.items : []
         baseResult = {
@@ -2596,6 +2687,7 @@ export default {
           hasMore: Boolean(fresh.hasMore),
           nextCursor: fresh.nextCursor || null,
           tgCooldownSkipped: Boolean(fresh.tgCooldownSkipped),
+          aliasQueries: Array.isArray(fresh.aliasQueries) ? fresh.aliasQueries : [],
         }
         writeCacheJson(searchCacheKey, baseResult, SEARCH_CACHE_TTL_SEC)
       }
@@ -2629,7 +2721,13 @@ export default {
         })
       }
 
-      const sorted = sortCloudSearchResults(filtered, sort, effectiveKeyword).slice(0, 120)
+      const sorted = sortCloudSearchResults(
+        filtered,
+        sort,
+        effectiveKeyword,
+        resolvedMedia,
+        Array.isArray(baseResult.aliasQueries) ? baseResult.aliasQueries : []
+      ).slice(0, 120)
       const enrichedItems = enrichItemsFromPosterCacheOnly(sorted, effectiveKeyword)
       return {
         items: enrichedItems,
@@ -3168,6 +3266,7 @@ async function executeProviderShareTransferAndList({
   let targetDirId = String(resumeTargetDirId || "")
   let shareTitle = String(title || resumeShareTitle || "")
   let videos = Array.isArray(preloadedVideos) ? preloadedVideos : []
+  let targetDirWasEmpty = false
 
   if (!targetDirId) {
     report(10, `正在转存到${providerLabel(provider)}...`, {
@@ -3185,6 +3284,7 @@ async function executeProviderShareTransferAndList({
           title,
         })
         targetDirId = String(transferRes.targetDirFid || "")
+        targetDirWasEmpty = Boolean(transferRes.targetDirWasEmpty)
         if (transferRes.rootFid && (account.transferRootFid !== transferRes.rootFid || account.transferRootName !== transferRes.rootDirName)) {
           patchAccount("quark", { transferRootFid: transferRes.rootFid, transferRootName: transferRes.rootDirName })
         }
@@ -3238,7 +3338,17 @@ async function executeProviderShareTransferAndList({
   if (videos.length === 0) {
     if (typeof host.sleep === "function") host.sleep(provider === "115" ? 600 : 300)
     if (provider === "quark") {
-      videos = await listQuarkVideosRecursive(latestAcc, targetDirId)
+      try {
+        videos = await listQuarkVideosRecursive(latestAcc, targetDirId)
+      } catch (err) {
+        if (targetDirWasEmpty && targetDirId) {
+          await deleteQuarkFiles(latestAcc.cookie, [targetDirId])
+        }
+        throw err
+      }
+      if (videos.length === 0 && targetDirWasEmpty && targetDirId) {
+        await deleteQuarkFiles(latestAcc.cookie, [targetDirId])
+      }
     } else if (provider === "115") {
       let allFiles = []
       for (let attempt = 0; attempt <= 3; attempt++) {
@@ -3253,7 +3363,10 @@ async function executeProviderShareTransferAndList({
       }
       if (videos.length === 0) throw new Error(classifyPan115NonVideoError(allFiles))
     } else if (provider === "guangya") {
+      const prevGyToken = latestAcc.accessToken
+      const prevGyRefresh = latestAcc.refreshToken
       videos = await listGuangyaVideosRecursive(latestAcc, targetDirId)
+      persistGuangyaTokenIfRefreshed(latestAcc, prevGyToken, prevGyRefresh)
     }
   }
   if (videos.length === 0) throw new Error("转存目录中未找到可播放的视频文件")

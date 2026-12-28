@@ -1,10 +1,14 @@
 import {
+  checkDriveSpaceEnough,
   cleanMediaTitle,
   fileExt,
   filterVideoFiles,
   formatCapacitySummary,
+  formatSpaceFailureError,
+  isSpaceErrorText,
   isVideoFilename,
   naturalCompare,
+  parseShareLink,
   sanitizePathSegment,
 } from "../core.mjs"
 import { qrCodeToSvgDataUri } from "../qrcode.mjs"
@@ -694,6 +698,125 @@ function pan115ThrowSnapWarningError(warn) {
   throw new Error("该 115 分享为压缩包（.zip/.rar），不支持直接播放，请选择非压缩包片源")
 }
 
+export async function fetchPan115Quota(cookie) {
+  const cleanCookie = String(cookie || "").trim()
+  if (!cleanCookie) return null
+  try {
+    const spaceResp = await host.fetch(`${PAN115_WEBAPI_BASE}/files/index_info?count_space_nums=0`, {
+      headers: pan115Headers(cleanCookie),
+      timeoutMs: 4000,
+    })
+    if (!spaceResp?.ok) return null
+    const spaceData = await spaceResp.json()
+    const si = spaceData?.data?.space_info || {}
+    const total = Number(si?.all_total?.size || 0)
+    const used = Math.max(0, Number(si?.all_use?.size || 0))
+    const freeRaw = Number(si?.all_remain?.size)
+    if (!(total > 0)) return null
+    return {
+      totalBytes: total,
+      usedBytes: used,
+      freeBytes: Number.isFinite(freeRaw) && freeRaw >= 0 ? freeRaw : Math.max(0, total - used),
+    }
+  } catch {
+    return null
+  }
+}
+
+export function parsePan115SnapCheckPayload(rawBody) {
+  if (!rawBody) return { alive: null, warning: "" }
+  let body
+  try {
+    body = typeof rawBody === "string" ? JSON.parse(rawBody) : rawBody
+  } catch {
+    return { alive: null, warning: "" }
+  }
+  if (p115JsonTruthy(body?.state)) {
+    const si = body?.data?.shareinfo || {}
+    const shareState = Number(si.share_state ?? 0)
+    const forbidReason = String(si.forbid_reason || "").trim()
+    const haveVio = Number(si.have_vio_file ?? 0)
+    const expireTime = Number(si.expire_time ?? 0)
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (
+      (shareState !== 0 && shareState !== 1) ||
+      forbidReason !== "" ||
+      haveVio !== 0 ||
+      (expireTime > 0 && expireTime < nowSec)
+    ) {
+      return { alive: false, warning: "" }
+    }
+    let warning = pan115InspectSnapWarning(body?.data?.list)
+    if (!warning) {
+      const shareTitle = p115JsonStr(si.share_title)
+      if (/(?:\.iso\b|\bBDISO\b|原盘\s*ISO)/i.test(shareTitle)) warning = "ISO原盘镜像（不支持直连播放）"
+      else if (/\.(?:zip|rar|7z)\b/i.test(shareTitle)) warning = "压缩包资源（不支持直连播放）"
+    }
+    return { alive: true, warning }
+  }
+  const errno = Number(body?.errno || 0)
+  const errStr = p115JsonStr(body?.error)
+  if (
+    errno === 4100008 ||
+    errno === 4100010 ||
+    errno === 4100012 ||
+    errno === 4100018 ||
+    errno === 4100026 ||
+    /失效|取消|过期|不存在|违规|访问码|提取码|关闭/.test(errStr)
+  ) {
+    return { alive: false, warning: "" }
+  }
+  return { alive: null, warning: "" }
+}
+
+export async function pan115BatchCheckSharesAlive(entries, cookie = "") {
+  if (!Array.isArray(entries) || entries.length === 0) return []
+  const results = entries.map(() => ({ alive: null, warning: "" }))
+  const pending = []
+  for (let i = 0; i < entries.length; i++) {
+    const parsed = parseShareLink(entries[i]?.link || "", entries[i]?.password || "")
+    if (!parsed || parsed.provider !== "115" || !parsed.shareId) {
+      results[i] = { alive: false, warning: "" }
+      continue
+    }
+    const url =
+      `${PAN115_WEBAPI_BASE}/share/snap?share_code=${encodeURIComponent(parsed.shareId)}` +
+      `&receive_code=${encodeURIComponent(parsed.password || "")}&cid=0&limit=20&offset=0`
+    pending.push({ idx: i, url })
+  }
+  const headers = pan115Headers(cookie)
+  for (let start = 0; start < pending.length; start += 8) {
+    const slice = pending.slice(start, start + 8)
+    let slots = []
+    try {
+      slots = await host.fetch(
+        slice.map((x) => ({
+          url: x.url,
+          method: "GET",
+          headers,
+          timeoutMs: 2500,
+        }))
+      )
+    } catch {
+      continue
+    }
+    if (!Array.isArray(slots)) continue
+    for (let j = 0; j < slice.length; j++) {
+      const slot = slots[j]
+      if (!slot || slot.error) continue
+      try {
+        const raw = typeof slot.text === "function" ? await slot.text() : slot.body || ""
+        if (raw) {
+          results[slice[j].idx] = parsePan115SnapCheckPayload(raw)
+        }
+      } catch {
+        // leave unknown
+      }
+    }
+  }
+  return results
+}
+
 export async function transferPan115Share(account, { shareId, password = "", rootDirName = "", title = "" }) {
   const cookie = account?.cookie
   if (!cookie) throw new Error("115 未登录")
@@ -705,6 +828,12 @@ export async function transferPan115Share(account, { shareId, password = "", roo
   }
 
   pan115ThrowSnapWarningError(pan115InspectSnapWarning(snapList))
+
+  let estimatedBytes = 0
+  for (const it of snapList) {
+    const sz = Number(it?.s || it?.size || 0)
+    if (sz > 0) estimatedBytes += sz
+  }
 
   // Peek 1 level inside single-folder share to catch ISO/archive wrapped shares before receiving
   if (snapList.length === 1) {
@@ -718,6 +847,10 @@ export async function transferPan115Share(account, { shareId, password = "", roo
     if (isOnlyDir && subCid && subCid !== "0") {
       try {
         const subSnap = await pan115SnapShareDir(cookie, shareId, password || "", subCid)
+        for (const sit of subSnap.items || []) {
+          const sz = Number(sit?.s || sit?.size || 0)
+          if (sz > 0) estimatedBytes += sz
+        }
         pan115ThrowSnapWarningError(pan115InspectSnapWarning(subSnap.items))
       } catch (err) {
         if (String(err?.message || "").includes("ISO") || String(err?.message || "").includes("压缩包")) {
@@ -726,6 +859,9 @@ export async function transferPan115Share(account, { shareId, password = "", roo
       }
     }
   }
+
+  const preQuota = await fetchPan115Quota(cookie)
+  checkDriveSpaceEnough("115 网盘", preQuota, estimatedBytes)
 
   const fileIds = []
   for (const it of snapList) {
@@ -839,8 +975,12 @@ export async function transferPan115Share(account, { shareId, password = "", roo
           recvErr = null
           break
         }
-        if (errText.includes("空间不足") || errText.includes("容量")) {
-          throw Object.assign(new Error(`115 网盘剩余空间不足: ${errText}`), { fatal: true })
+        if (isSpaceErrorText(errText) || errno === 20019 || errno === 20013) {
+          const freshQuota = await fetchPan115Quota(cookie)
+          throw Object.assign(
+            new Error(formatSpaceFailureError("115 网盘", freshQuota, errText)),
+            { fatal: true }
+          )
         }
         recvErr = new Error(`115 转存失败: ${errText || `errno=${errno}`}`)
         if (errText.includes("频繁") || errno === 99) {
@@ -866,16 +1006,22 @@ export async function transferPan115Share(account, { shareId, password = "", roo
   }
 }
 
-export async function listPan115FilesRecursive(account, startCid = "0", maxDepth = 6) {
+export async function listPan115FilesRecursive(account, startCid = "0", maxDepth = 6, maxFiles = 2000) {
   const cookie = account?.cookie
   if (!cookie) throw new Error("115 未登录")
 
   const files = []
   const queue = [{ cid: String(startCid || "0"), relDir: "", depth: 0 }]
 
-  while (queue.length > 0 && files.length < 500) {
+  while (queue.length > 0 && files.length < maxFiles) {
     const current = queue.shift()
-    const entries = await pan115ListDir(cookie, current.cid)
+    let entries = []
+    try {
+      entries = await pan115ListDir(cookie, current.cid)
+    } catch (err) {
+      if (current.depth === 0) throw err
+      continue
+    }
     for (const e of entries) {
       if (e.dir && e.cid) {
         if (current.depth < maxDepth) {
@@ -893,7 +1039,7 @@ export async function listPan115FilesRecursive(account, startCid = "0", maxDepth
           size: e.size,
           relDir: current.relDir,
         })
-        if (files.length >= 500) break
+        if (files.length >= maxFiles) break
       }
     }
   }

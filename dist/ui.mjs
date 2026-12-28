@@ -3,27 +3,27 @@ import { defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } 
 
 // src/core.mjs
 var DEFAULT_TG_CHANNELS = [
+  "Quark_Movies",
   "Lsp115",
-  "Channel_Shares_115",
-  "vip115hot",
-  "regeng115",
-  "gimy115iso",
   "regengguangya",
+  "yunpanquark",
+  "Channel_Shares_115",
   "pan_guangya",
+  "QukanMovie",
+  "vip115hot",
   "guangyapan_episode",
+  "FLMdongtianfudi",
+  "regeng115",
   "guangya_hdhive",
-  "guangyapindao",
-  "guangyaya2026",
   "dianying4k",
-  "guoman4K",
+  "gimy115iso",
+  "guangyapindao",
   "SharePanFilms",
+  "guoman4K",
+  "guangyaya2026",
   "Netdisk_Movies",
   "tgsearchers7",
   "Aliyun_4K_Movies",
-  "Quark_Movies",
-  "yunpanquark",
-  "FLMdongtianfudi",
-  "QukanMovie",
   "movielover8888_film3",
   "seedhub_pro"
 ];
@@ -73,6 +73,7 @@ function formatCredentialImportError(err) {
   }
   return INVALID_CREDENTIAL_MESSAGE;
 }
+var QUOTA_MIN_TRANSFER_FREE_BYTES = 512 * 1024 * 1024;
 
 // src/i18n.mjs
 var CLOUD_EN_TRANSLATIONS = {

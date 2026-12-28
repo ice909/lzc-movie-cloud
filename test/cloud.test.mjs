@@ -978,6 +978,79 @@ test("classifyTransferVideos & dedupDuplicateVideoCopies handle collections, mix
   ])
   assert.equal(tvOnly.mode, "tv")
   assert.equal(tvOnly.videos.length, 2)
+
+  // Compact "<Show>-<Ep><EpisodeTitle>" naming (e.g. 案发现场2-19狂犬之灾 .. 案发现场2-35烈性杀手)
+  const cnCompactVideos = [
+    { fid: "af35", filename: "案发现场2-35烈性杀手 (2007).mp4", size: 8e8, relDir: "" },
+    { fid: "af19", filename: "案发现场2-19狂犬之灾 (2007).mp4", size: 8e8, relDir: "" },
+    { fid: "af20", filename: "案发现场2-20电话玄机 (2007).mp4", size: 8e8, relDir: "" },
+    { fid: "af21", filename: "案发现场2-21四合院麻将 (2007).mp4", size: 8e8, relDir: "" },
+    { fid: "af22", filename: "案发现场2-22名车之殇 (2007).mp4", size: 8e8, relDir: "" },
+  ]
+  const cnCompactTv = classifyTransferVideos("案发现场2 (2007)", cnCompactVideos)
+  assert.equal(cnCompactTv.mode, "tv")
+  assert.equal(cnCompactTv.cleanedHint, "案发现场2")
+  assert.equal(cnCompactTv.preferredYear, 2007)
+  assert.equal(cnCompactTv.episodeOverrides?.get(cnCompactVideos[0])?.episode, 35)
+  assert.equal(cnCompactTv.episodeOverrides?.get(cnCompactVideos[1])?.episode, 19)
+
+  // Generic folder name falls back to common show prefix
+  const cnGenericHint = classifyTransferVideos("电视剧", cnCompactVideos)
+  assert.equal(cnGenericHint.mode, "tv")
+  assert.equal(cnGenericHint.cleanedHint, "案发现场2")
+
+  // Zero-padded attached numbers & constant numeric tokens in show title
+  const attachedVideos = [
+    { fid: "lj1", filename: "亮剑01.mp4", size: 9e8, relDir: "" },
+    { fid: "lj2", filename: "亮剑02.mp4", size: 9e8, relDir: "" },
+    { fid: "lj3", filename: "亮剑03.mp4", size: 9e8, relDir: "" },
+  ]
+  const attachedTv = classifyTransferVideos("亮剑", attachedVideos)
+  assert.equal(attachedTv.mode, "tv")
+  assert.equal(attachedTv.episodeOverrides?.get(attachedVideos[2])?.episode, 3)
+
+  const constantNumVideos = [
+    { fid: "dm1", filename: "大明王朝-1566-01.mp4", size: 1e9, relDir: "" },
+    { fid: "dm2", filename: "大明王朝-1566-02.mp4", size: 1e9, relDir: "" },
+  ]
+  const constantNumTv = classifyTransferVideos("大明王朝1566", constantNumVideos)
+  assert.equal(constantNumTv.mode, "tv")
+  assert.equal(constantNumTv.episodeOverrides?.get(constantNumVideos[0])?.episode, 1)
+  assert.equal(constantNumTv.episodeOverrides?.get(constantNumVideos[1])?.episode, 2)
+
+  // Negative guards: movie trilogies, multi-disc movies, and quality variants must NOT become TV
+  const lotrCollection = classifyTransferVideos("指环王三部曲", [
+    { fid: "l1", filename: "指环王-1护戒使者 (2001).mkv", size: 1e10, relDir: "" },
+    { fid: "l2", filename: "指环王-2双塔奇兵 (2002).mkv", size: 1e10, relDir: "" },
+    { fid: "l3", filename: "指环王-3王者无敌 (2003).mkv", size: 1e10, relDir: "" },
+  ])
+  assert.equal(lotrCollection.mode, "movie_collection")
+
+  const matrixNoYear = classifyTransferVideos("黑客帝国合集", [
+    { fid: "mx1", filename: "黑客帝国-1黑客帝国.mkv", size: 8e9, relDir: "" },
+    { fid: "mx2", filename: "黑客帝国-2重装上阵.mkv", size: 8e9, relDir: "" },
+    { fid: "mx3", filename: "黑客帝国-3矩阵革命.mkv", size: 8e9, relDir: "" },
+  ])
+  assert.equal(matrixNoYear.mode, "movie_collection")
+
+  const spidermanNoYear = classifyTransferVideos("蜘蛛侠", [
+    { fid: "sp1", filename: "蜘蛛侠1.mkv", size: 8e9, relDir: "" },
+    { fid: "sp2", filename: "蜘蛛侠2.mkv", size: 8e9, relDir: "" },
+    { fid: "sp3", filename: "蜘蛛侠3.mkv", size: 8e9, relDir: "" },
+  ])
+  assert.equal(spidermanNoYear.mode, "movie_collection")
+
+  const multiDiscMovie = classifyTransferVideos("泰坦尼克号 (1997)", [
+    { fid: "cd1", filename: "泰坦尼克号.CD01.mkv", size: 5e9, relDir: "" },
+    { fid: "cd2", filename: "泰坦尼克号.CD02.mkv", size: 5e9, relDir: "" },
+  ])
+  assert.equal(multiDiscMovie.mode, "movie")
+
+  const multiQualityMovie = classifyTransferVideos("流浪地球2 (2023)", [
+    { fid: "q1", filename: "流浪地球2 (2023) - 4K.mkv", size: 15e9, relDir: "" },
+    { fid: "q2", filename: "流浪地球2 (2023) - 1080P.mkv", size: 6e9, relDir: "" },
+  ])
+  assert.equal(multiQualityMovie.mode, "movie")
 })
 
 test("Quark transfer uses isolated subfolder, reuses existing videos, handles single-file shares, and blocks ISO-only shares", async () => {
